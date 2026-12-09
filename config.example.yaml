@@ -631,6 +631,14 @@ mqtt:
   username: ""
   password: ""
   base_topic: "ems"
+  # Höchster Mindest-SoC, den ems/cmd/min_soc annimmt. Ein Mindest-SoC von
+  # 99 % erzwänge Halten oder Netzladen, und die Nachricht bleibt im Broker.
+  min_soc_command_max_percent: 80
+  # Niedrigster Maximal-SoC, den ems/cmd/max_soc annimmt. Ein Wert nahe 0
+  # macht den Plan unlösbar; die Steuerung setzt dann aus.
+  max_soc_command_min_percent: 20
+  # ems/cmd/car_boost endet nach so vielen Stunden von selbst (0 = nie).
+  car_boost_max_hours: 12
   # Aktuelle Sollwerte des laufenden Slots als Einzeltopics publizieren
   publish_setpoints: true
   # Zusätzlich komplette 48h-Tabelle als JSON publizieren

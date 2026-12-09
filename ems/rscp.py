@@ -30,7 +30,10 @@ Verifiziert gegen echte Hardware (pye3dc 0.10):
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
+import tempfile
 import threading
 import time
 from collections import deque
@@ -209,6 +212,7 @@ class E3DCLink:
             if self._e3dc is not None and self._curtailment_active:
                 self._set_derate_percent(self._normal_derate_percent())
                 self._curtailment_active = False
+                self._merker_loeschen()
                 log.info("RSCP: PV-Abregelung beim Beenden aufgehoben.")
         except Exception as exc:  # pragma: no cover
             log.warning("RSCP: PV-Abregelung beim Beenden nicht aufhebbar (%s).", exc)
@@ -744,6 +748,91 @@ class E3DCLink:
                                 else float(settings["maxDischargePower"])),
         }
 
+    # ---- Merker der PV-Abregelung ------------------------------------- #
+    # Die PV-Grenze steht dauerhaft am E3DC. Nach einem harten Prozessende
+    # (SIGKILL, Stromausfall, Watchdog-Abbruch) beginnt der neue Prozess mit
+    # _curtailment_active = False - und merkte sich den liegengebliebenen
+    # Wert beim ersten Zugriff sogar als "Normalwert". Am Geraet ist ein Rest
+    # des EMS nicht von einer fremden Grenze (70-%-Regel des Installateurs) zu
+    # unterscheiden; das kann nur ein Merker auf der Platte.
+    def _merker_pfad(self) -> Optional[str]:
+        return getattr(self.rc, "curtailment_state_path", None) or None
+
+    def _merker_setzen(self, normal_percent: float) -> None:
+        pfad = self._merker_pfad()
+        if not pfad:
+            return
+        try:
+            verzeichnis = os.path.dirname(os.path.abspath(pfad)) or "."
+            fd, tmp = tempfile.mkstemp(prefix=".e3dc_abregelung-",
+                                       suffix=".tmp", dir=verzeichnis)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"active": True,
+                               "baseline_percent": float(normal_percent),
+                               "ts": pd.Timestamp.now(tz="UTC").isoformat()},
+                              fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, pfad)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as exc:
+            log.warning("RSCP: Merker der PV-Abregelung nicht schreibbar (%s) "
+                        "- nach einem harten Prozessende bliebe die Grenze "
+                        "unbemerkt.", exc)
+
+    def _merker_loeschen(self) -> None:
+        pfad = self._merker_pfad()
+        if not pfad:
+            return
+        try:
+            os.unlink(pfad)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("RSCP: Merker der PV-Abregelung nicht loeschbar (%s).",
+                        exc)
+
+    def adopt_stale_curtailment(self) -> dict:
+        """Beim Dienststart: eine PV-Grenze uebernehmen, die ein nicht sauber
+        beendeter Vorgaenger gesetzt hat. Sie gilt dann als aktiv und wird vom
+        naechsten Zyklus, vom Befehlsablauf oder von ``close()`` aufgehoben.
+
+        Rueckgabe ``found``: True/False, None = nicht geprueft."""
+        pfad = self._merker_pfad()
+        if (not pfad or not self.rc.control_enabled
+                or not self.rc.curtailment_control_enabled):
+            return {"found": None}
+        try:
+            with open(pfad, encoding="utf-8") as fh:
+                merker = json.load(fh)
+        except FileNotFoundError:
+            return {"found": False}
+        except (OSError, ValueError) as exc:
+            log.warning("RSCP: Merker der PV-Abregelung nicht lesbar (%s).", exc)
+            return {"found": False}
+        if not (isinstance(merker, dict) and merker.get("active")):
+            return {"found": False}
+        try:
+            normal = float(merker.get("baseline_percent"))
+        except (TypeError, ValueError):
+            normal = float(self.rc.curtailment_normal_percent)
+        if not 0.0 <= normal <= 100.0:
+            normal = float(self.rc.curtailment_normal_percent)
+        with self._manual_lock:
+            self._curtailment_baseline_percent = normal
+            self._curtailment_active = True
+            self._frist_sichern()
+        log.warning("RSCP: PV-Abregelung eines nicht sauber beendeten Laufs "
+                    "vorgefunden (gesetzt %s) - wird auf %.0f %% "
+                    "zurückgenommen.", merker.get("ts"), normal)
+        return {"found": True, "baseline_percent": normal}
+
     def read_curtailment(self) -> dict:
         """Aktuelle PV-Abregelgrenze direkt vom E3DC zurücklesen."""
         from e3dc._rscpTags import RscpTag
@@ -850,10 +939,14 @@ class E3DCLink:
                 # nächste Zyklus - Restdivergenz ist auf ein Slotintervall begrenzt.
                 available_w = max(0.0, float(row.get("pv_w", 0.0)) - requested_w)
                 target = min(normal, 100.0 * available_w / peak_w)
-            self._set_derate_percent(target)
-            after = self.read_curtailment()
             tolerance = max(
                 0.0, float(self.rc.curtailment_verify_tolerance_percent))
+            if target < normal - tolerance:
+                # VOR dem Schreiben: stirbt der Prozess danach hart, weiss
+                # der naechste trotzdem, dass die Grenze vom EMS stammt.
+                self._merker_setzen(normal)
+            self._set_derate_percent(target)
+            after = self.read_curtailment()
             if abs(after["percent"] - target) > tolerance:
                 # Zustand unklar: beim naechsten Mal wieder aufheben.
                 self._curtailment_active = True
@@ -862,6 +955,8 @@ class E3DCLink:
                     f"PV-Grenze Soll {target:.1f} %, Ist {after['percent']:.1f} %.",
                     expected={"percent": round(target, 2)}, actual=after)
             self._curtailment_active = target < normal - tolerance
+            if not self._curtailment_active:
+                self._merker_loeschen()
             return self._control_status(
                 True, "curtailment_confirmed", "pv_curtailment",
                 f"E3DC bestätigt PV-Grenze {after['percent']:.1f} %.",
@@ -1030,6 +1125,7 @@ class E3DCLink:
             # steuerung inzwischen per Config/Overlay abgeschaltet wurde.
             self._set_derate_percent(self._normal_derate_percent())
             self._curtailment_active = False
+            self._merker_loeschen()
             log.info("RSCP: PV-Abregelung bei %s aufgehoben.", anlass)
             return True
         except Exception as exc:
