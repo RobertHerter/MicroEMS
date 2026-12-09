@@ -262,8 +262,9 @@ def validate_plan(config: Config, result: OptimizerResult,
     add(_mask_violation("pv.dc_only_from_pv", "error", dc + curt > pv + TOL_W,
         "DC-Laden + Abregelung übersteigt PV"))
     add(_mask_violation("pv.dc_le_surplus", "error",
-        dc > np.maximum(0.0, pv - load) + TOL_W,
-        "DC-Laden über PV-Überschuss (getarntes Netzladen)"))
+        dc > np.maximum(0.0, pv - total_load) + TOL_W,
+        "DC-Laden über PV-Überschuss nach allen Verbrauchern "
+        "(getarntes Netzladen)"))
 
     # Kein Entladen bei PV-Überschuss (außer erlaubtem Akku->Netz)
     if not config.optimization.allow_grid_discharge:
