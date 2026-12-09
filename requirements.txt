@@ -2,9 +2,9 @@
 # Install into a venv:  python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 # Reproduzierbare Installation (exakt getestete Versionen): pip install -r requirements.lock
 
-PyYAML>=6.0.3
+PyYAML>=6.0.4
 pandas>=3.1.1
-numpy>=2.5.4
+numpy>=2.5.5
 python-dateutil>=2.9.0.post0
 
 # Optimierung (MILP). PuLP 4.0.0 (25.09.2026) bindet Variablen an das Problem
@@ -15,7 +15,7 @@ python-dateutil>=2.9.0.post0
 # System-CBC (Paket coinor-cbc), der Produktivpfad ist ohnehin HiGHS.
 # Seit 09.11.2026 mindestens 4.2.0: 13 echte Laeufe unter 4.0.0 und 4.2.0
 # bitgleich (Plan und Kosten).
-PuLP>=4.2.0,<5
+PuLP>=4.3.1,<5
 # HiGHS ist der PRODUKTIV genutzte Solver: schneller als das gebuendelte CBC und
 # mit festem Seed deterministisch (gleicher Input -> gleicher Plan). Darauf bauen
 # Plan-Stabilitaet, Warmstart-Artefakt-Erkennung und der Kalt-Resolve auf. Fehlt
@@ -30,7 +30,7 @@ PuLP>=4.2.0,<5
 highspy>=1.16.0
 
 # Feiertage (Verbrauchsprognose)
-holidays>=0.108
+holidays>=0.109
 
 # InfluxDB – beide Clients, je nach konfigurierter Version wird einer genutzt
 influxdb>=5.3.2          # InfluxDB 1.x (InfluxQL)
