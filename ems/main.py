@@ -101,6 +101,10 @@ _shadow_curves = {"generated": None, "series": None}
 _last_solve_snapshot = {"inputs": None, "config": None}
 # Monotone Zeit des letzten erfolgreichen Zyklus (Staleness-Watchdog, #7).
 _last_cycle_ok = {"monotonic": None}
+# Der Slot, den der laufende Zyklus zuletzt kommandiert hat (MQTT oder RSCP).
+# Die Dienstschleife setzt ihn vor jedem Zyklus zurueck und liest ihn danach,
+# um den Folgeslot nicht auszulassen (siehe _next_cycle_mark).
+_cycle_control_slot = {"ts": None}
 
 
 def _runtime_iso() -> str:
@@ -784,6 +788,98 @@ def _store_control_status(config, status) -> None:
         log.warning("E3DC-Steuerstatus nicht speicherbar (%s).", exc)
 
 
+def _prune_live_samples(config, now) -> None:
+    """Alte 5-s-Live-Werte loeschen - in JEDEM Zyklus.
+
+    Der 5-s-Schreiber (execution_audit) haengt nur an live_nowcast_enabled und
+    einer E3DC-Verbindung. Aufgeraeumt wurde frueher nur im Zweig
+    ``history_source`` und nur mit Live-Werten: ohne den Schalter wuchs die
+    Tabelle um 17.280 Zeilen am Tag, rund 1 GB im Jahr."""
+    if not config.forecast.live_nowcast_enabled:
+        return
+    try:
+        from .local_history import prune_live_samples
+        prune_live_samples(
+            config.e3dc_rscp.history_db_path,
+            pd.Timestamp(now) - pd.Timedelta(
+                days=max(1, config.forecast.live_nowcast_retention_days)))
+    except Exception as exc:
+        log.warning("Aufräumen der Live-Werte fehlgeschlagen (%s).", exc)
+
+
+def _next_cycle_mark(now: float, interval: float, offset: float,
+                     commanded_slot: float | None = None,
+                     slot_s: float | None = None) -> float:
+    """Startzeit (Epoche) des naechsten Zyklus.
+
+    Regelfall: die naechste glatte Raster-Marke plus Versatz; liegt sie
+    weniger als 5 s entfernt, die uebernaechste.
+
+    Ausnahme: ``commanded_slot`` ist der Slotbeginn, den der gerade beendete
+    Zyklus kommandiert hat. Endet der Zyklus erst hinter der Slotgrenze (per
+    MQTT/Dashboard ausserhalb des Rasters gestartet, langer Solve), laege die
+    naechste Raster-Marke einen ganzen Slot spaeter - der Folgeslot behielte
+    15 min lang Sollwert und Lastschaltungen des Vorgaengers. Dann startet der
+    naechste Zyklus schon an dessen Marke, oder sofort, wenn sie vorbei ist.
+    Hat der Zyklus bereits den laufenden Slot kommandiert, aendert sich nichts.
+    Nur wenn je Slot ueberhaupt ein Zyklus vorgesehen ist (Raster <= Slot)."""
+    mark = (now // interval + 1) * interval + offset
+    if mark - now < 5.0:           # zu knapp -> erst zur übernächsten Marke
+        mark += interval
+    if commanded_slot is not None and slot_s and interval <= slot_s:
+        faellig = commanded_slot + slot_s + offset
+        if faellig < mark:
+            mark = max(faellig, now)
+    return mark
+
+
+def _startup_control(config, e3dc, publisher) -> None:
+    """Steuerzustand beim Dienststart herstellen.
+
+    Sofort-Reapply: den zuletzt gesicherten Steuerbefehl direkt beim Start
+    anwenden, BEVOR der erste (10-20s) Solve läuft. Schließt die Steuer-Lücke
+    nach einem Neustart (sauberes Herunterfahren gibt die Limits frei ->
+    Peak-Shaping würde sonst bis zum ersten Zyklus aussetzen). Nur wenn der
+    Befehl frisch ist (<= 2 Slots alt), sonst ist er überholt und der erste
+    Solve regelt ohnehin gleich.
+
+    Ohne frischen Befehl: Limits freigeben, die ein nicht sauber beendeter
+    Vorgaenger am E3DC hinterlassen hat (SIGKILL, Stromausfall, der
+    35-min-Watchdog von systemd). Der neue Prozess kennt sie nicht, und kommt
+    kein Zyklus bis zur Steuerung, blieben sie unbegrenzt stehen."""
+    if e3dc is None or not config.e3dc_rscp.control_enabled:
+        return
+    angewandt = False
+    try:
+        from .local_history import read_last_control
+        ts, cmd = read_last_control(config.e3dc_rscp.history_db_path,
+                                    config.general.timezone)
+        if ts is not None and cmd:
+            age = pd.Timestamp.now(tz=config.general.timezone) - ts
+            if age <= pd.Timedelta(minutes=2 * config.general.run_interval_minutes):
+                startup_status = _apply_curtailment_and_control(e3dc, cmd)
+                angewandt = True
+                _store_control_status(config, startup_status)
+                _publish_control_alarm(publisher, config, startup_status)
+                log.info("Sofort-Reapply: letzter Steuerbefehl (%s, Laden<=%.0f "
+                         "Entladen<=%.0f W, Netzladen %.0f W) beim Start "
+                         "angewandt.", ts.strftime("%H:%M"),
+                         cmd.get("batt_charge_limit_w") or 0.0,
+                         cmd.get("batt_discharge_limit_w") or 0.0,
+                         cmd.get("batt_grid_charge_w") or 0.0)
+            else:
+                log.info("Sofort-Reapply übersprungen: letzter Befehl zu alt "
+                         "(%s).", ts.strftime("%d.%m %H:%M"))
+    except Exception as exc:  # pragma: no cover
+        log.warning("Sofort-Reapply fehlgeschlagen (%s).", exc)
+    if not angewandt:
+        try:
+            e3dc.release_stale_limits()
+        except Exception as exc:  # pragma: no cover
+            log.warning("Prüfung auf Limits des Vorgängers fehlgeschlagen "
+                        "(%s).", exc)
+
+
 def _apply_curtailment_and_control(e3dc, cmd) -> dict:
     """PV-Abregelung + Akku-Steuerung eines Slots anwenden und zu EINEM
     Steuerstatus zusammenführen. Scheitert die Abregelung, wird der Akku-Befehl
@@ -953,6 +1049,15 @@ def _dispatch_control(action, payload, *, config, publisher, e3dc, config_path,
         # Ohne gueltige Dauer entstand frueher ein UNBEFRISTETER Eingriff.
         if not (np.isfinite(minutes) and 1.0 <= minutes <= 24 * 60):
             raise ValueError("minutes muss zwischen 1 und 1440 liegen")
+        if act not in ("charge", "grid_charge", "pv_charge", "discharge",
+                       "idle", "auto", "stop"):
+            raise ValueError(
+                f"Unbekannte Aktion: {act!r} "
+                "(charge|grid_charge|pv_charge|discharge|idle|auto)")
+        if schedule_runner is not None:
+            # VOR dem Befehl: ein laufender Planeintrag wird abgeloest und
+            # sendet an seinem Ende kein "auto" mehr in diesen Eingriff hinein.
+            schedule_runner.superseded()
         return e3dc.manual_power(act, watts, minutes * 60.0)
     if action == "battery_schedule":
         if schedule_runner is None:
@@ -1621,24 +1726,23 @@ def run_once(config: Config, publisher: HomeyMqttPublisher | None = None,
             # Ist-Werte lokal protokollieren (Ersatz für die InfluxDB-Ist-Signale).
             if config.e3dc_rscp.history_source:
                 try:
-                    write_actuals(config.e3dc_rscp.history_db_path, now, live)
+                    # keep_soc: `now` ist der Slotbeginn, die Lesung von
+                    # der Wanduhr - eine Neuberechnung mitten im Slot darf den
+                    # Slot-Start-SoC nicht ersetzen.
+                    write_actuals(config.e3dc_rscp.history_db_path, now, live,
+                                  keep_soc=True)
                     if config.forecast.live_nowcast_enabled:
-                        from .local_history import (prune_live_samples,
-                                                    write_live_sample)
+                        from .local_history import write_live_sample
                         write_live_sample(
                             config.e3dc_rscp.history_db_path, now, live)
                         _settle_actual_slots(config, now)
-                        prune_live_samples(
-                            config.e3dc_rscp.history_db_path,
-                            now - pd.Timedelta(
-                                days=max(
-                                    1, config.forecast.live_nowcast_retention_days)))
                 except Exception as exc:
                     log.warning("Ist-Wert-Protokollierung fehlgeschlagen (%s).", exc)
             try:
                 execution_status = _audit_execution(config, now, live, e3dc=e3dc)
             except Exception as exc:
                 log.warning("Soll/Ist-Ausführungsprüfung fehlgeschlagen (%s).", exc)
+        _prune_live_samples(config, now)
 
         # Slot-0-Anker: für den unmittelbar laufenden Slot schlägt die
         # Live-Messung (RSCP direkt, sonst Mittel der letzten Slot-Länge aus
@@ -2148,6 +2252,7 @@ def run_once(config: Config, publisher: HomeyMqttPublisher | None = None,
             _publish_execution_alarm(publisher, config, execution_status)
             _publish_load_feedback_alarm(publisher, load_feedback_status)
             steuer_ts = _control_slot(config, now)
+            _cycle_control_slot["ts"] = steuer_ts
             if steuer_ts != now:
                 log.warning(
                     "Zyklus lief ueber die Slotgrenze: Plan beginnt %s, "
@@ -2217,6 +2322,7 @@ def run_once(config: Config, publisher: HomeyMqttPublisher | None = None,
                     _publish_control_alarm(publisher, config, previous)
                 try:
                     steuer_ts = _control_slot(config, now)
+                    _cycle_control_slot["ts"] = steuer_ts
                     pos = result.table.index.get_indexer(
                         [steuer_ts], method="ffill")[0]
                     row = result.table.iloc[max(pos, 0)]
@@ -2575,7 +2681,8 @@ def _intraday_ratios(repo, config, forecaster, history, temp, now, hist_pv=None,
     return load_ratio, pv_ratio
 
 
-_last_weather_fetch = 0.0
+_last_weather_fetch = 0.0          # letzter ERFOLG (auch fuer den Quellen-Status)
+_last_weather_fail = 0.0           # letzter GESCHEITERTER Abruf (Drossel)
 _last_grid_weather_fetch = 0.0
 _last_efficiency_check = 0.0
 _last_load_bias = None
@@ -2601,8 +2708,12 @@ def _refresh_weather_cache(config) -> None:
     greift innerhalb desselben Zyklus einfach den frischen Cache)."""
     if not config.weather.enabled:
         return
-    global _last_weather_fetch
-    if _time.time() - _last_weather_fetch <= 300:
+    global _last_weather_fetch, _last_weather_fail
+    jetzt = _time.time()
+    # Auch Ausfaelle drosseln (wie _refresh_spot): haengt Open-Meteo, wartete
+    # sonst der zweite Aufrufer desselben Zyklus noch einmal das volle
+    # Zeitlimit ab. Der naechste Zyklus versucht es wieder.
+    if jetzt - _last_weather_fetch <= 300 or jetzt - _last_weather_fail <= 300:
         return
     w, db = config.weather, config.e3dc_rscp.history_db_path
     try:
@@ -2618,10 +2729,12 @@ def _refresh_weather_cache(config) -> None:
         n_a = write_weather_forecast_archive(
             db, issue_time, temp_map, rad_map)
         _last_weather_fetch = _time.time()
+        _last_weather_fail = 0.0
         log.info("Open-Meteo: %d Temperatur- + %d Strahlungs-Stundenwerte "
                  "aktualisiert; %d Zukunftszeitpunkte archiviert.",
                  n_t, n_r, n_a)
     except Exception as exc:
+        _last_weather_fail = _time.time()
         log.warning("Open-Meteo-Abruf fehlgeschlagen (%s) – nutze Cache.", exc)
 
 
@@ -3332,34 +3445,7 @@ def main() -> None:
         except Exception as exc:
             log.warning("RSCP-Anbindung nicht verfügbar (%s).", exc)
 
-    # Sofort-Reapply: den zuletzt gesicherten Steuerbefehl direkt beim Start
-    # anwenden, BEVOR der erste (10-20s) Solve läuft. Schließt die Steuer-Lücke
-    # nach einem Neustart (sauberes Herunterfahren gibt die Limits frei ->
-    # Peak-Shaping würde sonst bis zum ersten Zyklus aussetzen). Nur wenn der
-    # Befehl frisch ist (<= 2 Slots alt), sonst ist er überholt und der erste
-    # Solve regelt ohnehin gleich.
-    if e3dc is not None and config.e3dc_rscp.control_enabled:
-        try:
-            from .local_history import read_last_control
-            ts, cmd = read_last_control(config.e3dc_rscp.history_db_path,
-                                        config.general.timezone)
-            if ts is not None and cmd:
-                age = pd.Timestamp.now(tz=config.general.timezone) - ts
-                if age <= pd.Timedelta(minutes=2 * config.general.run_interval_minutes):
-                    startup_status = _apply_curtailment_and_control(e3dc, cmd)
-                    _store_control_status(config, startup_status)
-                    _publish_control_alarm(publisher, config, startup_status)
-                    log.info("Sofort-Reapply: letzter Steuerbefehl (%s, Laden<=%.0f "
-                             "Entladen<=%.0f W, Netzladen %.0f W) beim Start "
-                             "angewandt.", ts.strftime("%H:%M"),
-                             cmd.get("batt_charge_limit_w") or 0.0,
-                             cmd.get("batt_discharge_limit_w") or 0.0,
-                             cmd.get("batt_grid_charge_w") or 0.0)
-                else:
-                    log.info("Sofort-Reapply übersprungen: letzter Befehl zu alt "
-                             "(%s).", ts.strftime("%d.%m %H:%M"))
-        except Exception as exc:  # pragma: no cover
-            log.warning("Sofort-Reapply fehlgeschlagen (%s).", exc)
+    _startup_control(config, e3dc, publisher)
 
     # Persistente manuelle Lade-/Entladepläne laufen unabhängig von Browser
     # und 15-min-Optimierungszyklus. Nur bei explizit aktivierter Dashboard-
@@ -3416,6 +3502,7 @@ def main() -> None:
             if _service_restart_requested.is_set():
                 break
             shutdown["in_cycle"] = True
+            _cycle_control_slot["ts"] = None
             try:
                 run_once(config, publisher, e3dc)
             except SolverCancelled:
@@ -3436,9 +3523,16 @@ def main() -> None:
             # Bis zur nächsten glatten Raster-Marke (z. B. :00/:15/:30/:45) warten;
             # ein MQTT-Kommando (ems/cmd/recalc, car_boost) bricht das Warten ab.
             now = _time.time()
-            next_mark = (now // interval + 1) * interval + offset
-            if next_mark - now < 5.0:      # zu knapp -> erst zur übernächsten Marke
-                next_mark += interval
+            kommandiert = _cycle_control_slot["ts"]
+            next_mark = _next_cycle_mark(
+                now, interval, offset,
+                None if kommandiert is None
+                else pd.Timestamp(kommandiert).timestamp(),
+                config.general.slot_minutes * 60.0)
+            if next_mark < (now // interval + 1) * interval:
+                log.info("Zyklus endete hinter der Slotgrenze - der laufende "
+                         "Slot bekommt seinen Befehl in %.0f s statt erst zur "
+                         "nächsten Raster-Marke.", max(0.0, next_mark - now))
             # In Schritten warten: MQTT-Recalc bricht sofort ab; zusätzlich prüft
             # jeder Schritt eine große Live-Abweichung vom Plan (Auto-Recalc).
             check = (max(10.0, config.recalc.check_seconds)

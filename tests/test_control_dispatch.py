@@ -54,6 +54,10 @@ def _dispatch(action, payload, cfg, tmp_path, publisher=None, e3dc=None,
 
 
 def test_recalc_sets_event_and_queues(tmp_path):
+    # Der Laufzeitstatus ist prozessweit: ein Test davor im selben Worker
+    # (test_runtime_status) laesst pending_recalc gesetzt - dann waere diese
+    # Anforderung nicht mehr "frisch".
+    m._runtime_update(state="ready", pending_recalc=False)
     cfg = _cfg(tmp_path)
     pub = _Pub()
     out = _dispatch("recalc", {}, cfg, tmp_path, publisher=pub)
@@ -422,3 +426,29 @@ def test_load_change_is_all_or_nothing(tmp_path):
     assert ld.enabled is True and ld.target_c == 28.0
     assert pub.load_overrides == {}
     assert not (tmp_path / "config_overrides.yaml").exists()
+
+
+def test_direct_battery_command_tells_the_schedule_runner():
+    import inspect
+    import ems.main as m
+
+    class Link:
+        def manual_power(self, action, watts=0.0, seconds=0.0):
+            return {"mode": 0, "active": False}
+
+    class Runner:
+        def __init__(self):
+            self.abgeloest = 0
+
+        def superseded(self):
+            self.abgeloest += 1
+            return []
+
+    cfg = make_config()
+    cfg.e3dc_rscp.control_enabled = True
+    runner = Runner()
+    params = inspect.signature(m._dispatch_control).parameters
+    kw = {name: None for name in params if name not in ("action", "payload")}
+    kw.update(config=cfg, e3dc=Link(), schedule_runner=runner)
+    m._dispatch_control("battery", {"action": "auto"}, **kw)
+    assert runner.abgeloest == 1

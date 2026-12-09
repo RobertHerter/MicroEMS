@@ -309,3 +309,53 @@ def test_runner_fails_rows_with_unreadable_times(tmp_path):
     runner._tick()
     assert link.calls == []
     assert runner.store.active() == []
+
+
+def _laufender_plan(tmp_path, action="charge"):
+    cfg = make_config()
+    cfg.e3dc_rscp.history_db_path = str(tmp_path / "history.sqlite")
+    link = FakeLink(soc=50.0)
+    runner = ManualScheduleRunner(cfg, link, poll_seconds=10)
+    row = runner.add({"action": action,
+                      "start": pd.Timestamp.now(tz=cfg.general.timezone).isoformat(),
+                      "watts": 2500, "duration_minutes": 30})
+    runner._tick()
+    assert runner.store.get(row["id"])["status"] == "running"
+    return cfg, link, runner, row
+
+
+def test_direct_command_ends_running_schedule_entry(tmp_path):
+    """Direkter Eingriff im Dashboard waehrend eines laufenden Planeintrags:
+    der Eintrag blieb "running". Nach einem Dienstneustart vor seinem Ende
+    (jedes Speichern der Konfiguration loest einen aus) nahm der Runner ihn
+    wieder auf und lud bzw. entlud fuer die Restzeit erneut."""
+    cfg, link, runner, row = _laufender_plan(tmp_path)
+    beendet = runner.superseded()
+    assert beendet == [row["id"]]
+    assert runner.store.get(row["id"])["status"] == "cancelled"
+    # Ein neuer Runner (Dienstneustart) nimmt nichts wieder auf.
+    link2 = FakeLink(soc=50.0)
+    ManualScheduleRunner(cfg, link2, poll_seconds=10)._tick()
+    assert link2.calls == []
+
+
+def test_superseded_entry_does_not_cut_the_direct_command_short(tmp_path):
+    """Der abgeloeste Eintrag darf an seinem Ende kein "auto" mehr senden -
+    das beendete sonst den direkten Eingriff, der ihn ersetzt hat."""
+    cfg, link, runner, row = _laufender_plan(tmp_path)
+    runner.superseded()
+    vorher = list(link.calls)
+    runner._tick()
+    assert link.calls == vorher
+
+
+def test_superseded_without_running_entry_is_a_noop(tmp_path):
+    cfg = make_config()
+    cfg.e3dc_rscp.history_db_path = str(tmp_path / "history.sqlite")
+    runner = ManualScheduleRunner(cfg, FakeLink(), poll_seconds=10)
+    geplant = runner.add({
+        "action": "charge", "watts": 2500, "duration_minutes": 30,
+        "start": (pd.Timestamp.now(tz=cfg.general.timezone)
+                  + pd.Timedelta(hours=2)).isoformat()})
+    assert runner.superseded() == []
+    assert runner.store.get(geplant["id"])["status"] == "planned"

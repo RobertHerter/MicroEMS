@@ -170,7 +170,7 @@ def test_read_live_mapping():
 
 
 def test_pv_curtailment_is_written_verified_and_restored():
-    cfg, link = _link(curtailment_control_enabled=True)
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True)
     fake = link._e3dc
     status = link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 4100})
     assert status["ok"] is True
@@ -182,7 +182,7 @@ def test_pv_curtailment_is_written_verified_and_restored():
 
 
 def test_pv_curtailment_write_failure_is_reported():
-    cfg, link = _link(curtailment_control_enabled=True)
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True)
     link._e3dc.derate_write_error = RuntimeError("not authorized")
     status = link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 4100})
     assert status["ok"] is False
@@ -213,7 +213,7 @@ def test_pv_curtailment_inherent_clip_is_not_a_failure():
 
 def test_pv_curtailment_not_required_is_noop():
     """Keine Abregelung geplant und keine aktive Grenze -> No-op ohne Alarm."""
-    cfg, link = _link(curtailment_control_enabled=True)
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True)
     status = link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 0.0})
     assert status["state"] == "not_required" and status["ok"] is None
     assert link._curtailment_active is False
@@ -222,7 +222,7 @@ def test_pv_curtailment_not_required_is_noop():
 def test_pv_curtailment_readback_mismatch_is_reported():
     """Bleibt der zurückgelesene Derate-Wert vom Soll entfernt (Schreiben ohne
     Wirkung), wird das als curtailment_mismatch gemeldet."""
-    cfg, link = _link(curtailment_control_enabled=True)
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True)
     from e3dc._rscpTags import RscpTag
     orig = link._e3dc.sendRequest
 
