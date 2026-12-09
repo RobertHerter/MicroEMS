@@ -83,9 +83,16 @@ class ManualScheduleStore:
             raise ValueError("Unbekannter E3/DC-Modus")
         if start is None or str(start).strip() == "":
             raise ValueError("Startzeit fehlt")
-        if start is None or str(start).strip() == "":
-            raise ValueError("Startzeit fehlt")
-        start = _utc(start, self.timezone)
+        try:
+            start = _utc(start, self.timezone)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Startzeit nicht lesbar: {exc}") from None
+        # "NaT"/NaN ergeben einen Zeitstempel, fuer den JEDER Vergleich falsch
+        # ist: die Bereichspruefungen unten liessen ihn durch, gespeichert
+        # wurde start_ts = end_ts = "NaT" - ein Eintrag, der nie endet, in der
+        # Liste nicht erscheint und den Akku bei jedem Tick neu ansteuert.
+        if pd.isna(start):
+            raise ValueError("Startzeit ist kein gültiger Zeitpunkt")
         now = _utc(now or pd.Timestamp.now(tz=self.timezone), self.timezone)
         duration = float(duration_minutes)
         watts = float(watts)
@@ -291,8 +298,17 @@ class ManualScheduleRunner:
                     self._active_id = None
                 return
             for row in self.store.active():
-                start = pd.Timestamp(row["start_ts"])
-                end = pd.Timestamp(row["end_ts"])
+                try:
+                    start = pd.Timestamp(row["start_ts"])
+                    end = pd.Timestamp(row["end_ts"])
+                except (TypeError, ValueError):
+                    start = end = pd.NaT
+                if pd.isna(start) or pd.isna(end):
+                    # Unlesbare Zeiten (Altbestand, siehe add): beenden statt
+                    # bei jedem Tick erneut anzufassen. _finish schaltet auf
+                    # Auto, falls genau dieser Eintrag gerade laeuft.
+                    self._finish(row, "failed", "Zeitangaben nicht lesbar")
+                    continue
                 if end <= now:
                     if row["status"] == "planned":
                         # Nie angelaufen (Dienst stand über das ganze Fenster

@@ -278,3 +278,34 @@ def test_running_plan_still_stops_at_soc_limit(tmp_path, monkeypatch):
     assert saved["status"] == "completed"
     assert "Mindest-SoC" in saved["note"]
     assert link.calls[-1][0] == "auto"
+
+
+# --- Startzeit "NaT": kein unsichtbarer Dauer-Eintrag (Pruefung 09.12.2026) -- #
+
+@pytest.mark.parametrize("start", ["NaT", "nat", pd.NaT, float("nan")])
+def test_store_rejects_start_that_is_not_a_time(tmp_path, start):
+    store = ManualScheduleStore(str(tmp_path / "h.sqlite"), "Europe/Berlin")
+    # Vorher: alle Bereichspruefungen sind fuer NaT falsch, der Eintrag wurde
+    # mit start_ts = end_ts = "NaT" gespeichert - nie beendet, nie gelistet.
+    with pytest.raises(ValueError):
+        store.add("discharge", start, 3000, 15, 5000)
+    assert store.active() == []
+
+
+def test_runner_fails_rows_with_unreadable_times(tmp_path):
+    cfg = make_config()
+    cfg.e3dc_rscp.history_db_path = str(tmp_path / "h.sqlite")
+    link = FakeLink()
+    runner = ManualScheduleRunner(cfg, link)
+    # Altbestand aus der Zeit vor der Pruefung in add().
+    from contextlib import closing
+    with closing(runner.store._con()) as con:
+        con.execute(
+            "INSERT INTO manual_battery_schedule "
+            "(start_ts,end_ts,action,watts,duration_minutes,status,created_ts) "
+            "VALUES('NaT','NaT','discharge',3000,15,'planned','x')")
+        con.commit()
+    runner._tick()
+    runner._tick()
+    assert link.calls == []
+    assert runner.store.active() == []

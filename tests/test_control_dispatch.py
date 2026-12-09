@@ -406,3 +406,19 @@ def test_control_uses_the_wall_clock_slot_not_the_cycle_start(monkeypatch):
     monkeypatch.setattr(_m, "_now_slot",
                         lambda _c: pd.Timestamp("2026-08-17 14:00", tz=tz))
     assert _m._control_slot(cfg, plan_start) == plan_start
+
+
+def test_load_change_is_all_or_nothing(tmp_path):
+    """Ein ungueltiger Parameter verwirft die GANZE Aenderung. Vorher wurden
+    der Schalter und alle Parameter davor bereits gesetzt und ins Overlay
+    geschrieben, bevor der Fehler kam (Pruefung 09.12.2026)."""
+    cfg = _cfg(tmp_path)
+    pub = _Pub()
+    with pytest.raises(ValueError):
+        _dispatch("load", {"name": "Pool", "enabled": False,
+                           "params": {"target_c": 30.0, "bogus": 1}},
+                  cfg, tmp_path, publisher=pub)
+    ld = cfg.controllable_loads[0]
+    assert ld.enabled is True and ld.target_c == 28.0
+    assert pub.load_overrides == {}
+    assert not (tmp_path / "config_overrides.yaml").exists()
