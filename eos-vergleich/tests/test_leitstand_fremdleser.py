@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -142,7 +143,18 @@ def _start_reader(server: Path, archive: Path, patience: str = "-", rounds: int 
 
 
 def _finish(reader) -> dict:
-    out, err = reader.communicate(timeout=120)
+    # Nicht communicate(): das liest am Dateideskriptor und damit am Puffer von
+    # reader.stdout vorbei. Was _start_reader beim Lesen von "bereit" schon
+    # mit eingelesen hat (ein schneller Leser ist dann laengst fertig), ginge
+    # verloren.
+    watchdog = threading.Timer(120, reader.kill)
+    watchdog.start()
+    try:
+        out = reader.stdout.read()
+        err = reader.stderr.read()
+        reader.wait()
+    finally:
+        watchdog.cancel()
     if reader.returncode != 0:
         raise AssertionError(err)
     return json.loads(out)
@@ -368,6 +380,24 @@ class ForeignReaderTest(unittest.TestCase):
         self.assertEqual(broken["slots"], [0])
         self.assertIn("nicht lesbar", " ".join(broken["problems"]))
         self.assertEqual((healed["slots"], healed["problems"]), ([SLOTS], []))
+
+
+class ReaderHelperTest(unittest.TestCase):
+    """Die Hilfsfunktionen dieses Tests selbst."""
+
+    def test_ergebnis_eines_schon_fertigen_lesers_geht_nicht_verloren(self):
+        # Bei einem unlesbaren Archiv ist der Leser in Millisekunden fertig.
+        # Dann liegen "bereit" und das Ergebnis schon gemeinsam in der Pipe,
+        # wenn _start_reader die erste Zeile liest - beide landen im Puffer
+        # von reader.stdout. _finish muss das Ergebnis von dort holen.
+        child = subprocess.Popen(
+            [PYTHON, "-I", "-c", "print('bereit'); print('{\"slots\": [1]}')"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        child.wait(timeout=60)
+        self.assertEqual(child.stdout.readline().strip(), "bereit")
+
+        self.assertEqual(_finish(child), {"slots": [1]})
 
 
 class UmaskTest(unittest.TestCase):
