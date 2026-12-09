@@ -63,6 +63,10 @@ def server(tmp_path):
         if srv is not None:
             srv.shutdown()
             srv.server_close()
+    # Der Laufzeitstatus ist prozessweit: ein POST /api/recalc liesse
+    # pending_recalc fuer die naechsten Testmodule im selben Worker gesetzt.
+    from ems import main as _main
+    _main._runtime_update(state="ready", pending_recalc=False)
 
 
 def _request(cfg, method, path, headers=None, body=None):
@@ -231,3 +235,100 @@ def test_nan_load_parameter_is_rejected_and_not_persisted(server, tmp_path):
     assert status == 400, antwort
     assert cfg.controllable_loads[0].target_c == 28.0
     assert not (tmp_path / "config_overrides.yaml").exists()
+
+
+# --- Reste der Pruefung vom 09.12.2026 -------------------------------------- #
+
+def _kopf(cfg, path="/", headers=None):
+    con = http.client.HTTPConnection("127.0.0.1", cfg.dashboard.port, timeout=10)
+    try:
+        con.request("GET", path, headers=headers or {})
+        res = con.getresponse()
+        res.read()
+        return res.status, {k.lower(): v for k, v in res.getheaders()}
+    finally:
+        con.close()
+
+
+def _anmeldung(user, password):
+    import base64
+    return {"Authorization": "Basic " + base64.b64encode(
+        f"{user}:{password}".encode()).decode()}
+
+
+def test_responses_forbid_framing_by_other_sites(server):
+    """Ohne den Kopf laesst sich das Dashboard unsichtbar in eine fremde Seite
+    einbetten und der Nutzer zu Klicks auf die Steuerknoepfe verleiten."""
+    cfg = server()
+    status, kopf = _kopf(cfg, headers=_anmeldung("u", "p"))
+    assert status == 200
+    assert kopf.get("x-frame-options") == "SAMEORIGIN"
+    assert kopf.get("x-content-type-options") == "nosniff"
+
+
+def test_auth_throttle_blocks_after_repeated_failures():
+    drossel = ds._AuthThrottle(max_failures=3, window_s=60.0)
+    for t in (0.0, 1.0, 2.0):
+        assert not drossel.blocked("10.0.0.5", t)
+        drossel.failed("10.0.0.5", t)
+    assert drossel.blocked("10.0.0.5", 3.0)
+    assert not drossel.blocked("10.0.0.6", 3.0)        # andere Adresse frei
+    assert not drossel.blocked("10.0.0.5", 63.0)       # Fenster abgelaufen
+
+
+def test_auth_throttle_forgets_failures_after_success():
+    drossel = ds._AuthThrottle(max_failures=3, window_s=60.0)
+    drossel.failed("10.0.0.5", 0.0)
+    drossel.failed("10.0.0.5", 1.0)
+    drossel.succeeded("10.0.0.5")
+    drossel.failed("10.0.0.5", 2.0)
+    assert not drossel.blocked("10.0.0.5", 3.0)
+
+
+def test_auth_throttle_stays_bounded():
+    drossel = ds._AuthThrottle(max_failures=3, window_s=60.0, max_clients=50)
+    for i in range(500):
+        drossel.failed(f"10.0.{i // 250}.{i % 250}", float(i) / 100.0)
+    assert len(drossel._failures) <= 50
+
+
+def test_password_guessing_is_slowed_down_over_http(server):
+    """Basic-Auth liess beliebig viele Versuche zu."""
+    cfg = server()
+    for _ in range(ds.AUTH_MAX_FAILURES):
+        assert _kopf(cfg, headers=_anmeldung("u", "falsch"))[0] == 401
+    assert _kopf(cfg, headers=_anmeldung("u", "falsch"))[0] == 429
+    # Auch das richtige Passwort kommt waehrend der Sperre nicht durch -
+    # sonst liefe das Raten einfach weiter.
+    assert _kopf(cfg, headers=_anmeldung("u", "p"))[0] == 429
+
+
+def test_requests_without_credentials_do_not_count_as_failures(server):
+    """Der Browser fragt zuerst OHNE Anmeldung an und zeigt dann den Dialog."""
+    cfg = server()
+    for _ in range(ds.AUTH_MAX_FAILURES + 5):
+        assert _kopf(cfg)[0] == 401
+    assert _kopf(cfg, headers=_anmeldung("u", "p"))[0] == 200
+
+
+def test_start_warns_when_controls_are_reachable_without_login(server, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        server(username="", password="")
+    assert any("ohne Anmeldung" in r.getMessage() for r in caplog.records)
+
+
+def test_start_does_not_warn_with_login(server, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        server()
+    assert not any("ohne Anmeldung" in r.getMessage() for r in caplog.records)
+
+
+def test_load_names_are_escaped_in_the_profile_panel():
+    """x.name und x.reason kamen unescaped ins HTML der Lastprofil-Kacheln."""
+    import inspect
+    from ems import dashboard
+    quelle = inspect.getsource(dashboard)
+    assert "'<div class=\"l\">'+x.name+'</div>'" not in quelle
+    assert "+(x.reason||'noch nichts gelernt')+" not in quelle

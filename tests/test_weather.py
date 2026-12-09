@@ -197,3 +197,32 @@ def test_read_temp_and_solar_share_one_http_call(monkeypatch, tmp_path):
     emsmain._read_temp(None, cfg, now, now + pd.Timedelta(hours=4))
     emsmain._read_solar(cfg, now, now + pd.Timedelta(hours=4))
     assert len(calls) == 1, "fetch_forecast wurde mehr als einmal aufgerufen"
+
+
+# ---- Pruefung vom 09.12.2026: Abruf-Drossel ------------------------------- #
+def test_failed_weather_fetch_is_not_repeated_within_the_cycle(monkeypatch, tmp_path):
+    """_read_temp UND _read_solar rufen den Abruf auf. Nur der Erfolg wurde
+    gedrosselt: haengt Open-Meteo, wartete jeder Zyklus zweimal das volle
+    Zeitlimit ab (2 x 20 s), bevor die Prognose begann."""
+    from ems import main, weather
+    from tests.test_synthetic import make_config
+    aufrufe = []
+
+    def haengt(*a, **k):
+        aufrufe.append(1)
+        raise TimeoutError("timed out")
+    monkeypatch.setattr(weather, "fetch_forecast", haengt)
+    monkeypatch.setattr(main, "_last_weather_fetch", 0.0)
+    monkeypatch.setattr(main, "_last_weather_fail", 0.0, raising=False)
+    cfg = make_config()
+    cfg.weather.enabled = True
+    cfg.e3dc_rscp.history_db_path = str(tmp_path / "hist.sqlite")
+    main._refresh_weather_cache(cfg)
+    main._refresh_weather_cache(cfg)
+    assert len(aufrufe) == 1
+    # Der Quellen-Status zeigt weiter das Alter des letzten ERFOLGS.
+    assert main._last_weather_fetch == 0.0
+    # Im naechsten Zyklus (15 min spaeter) wird wieder versucht.
+    monkeypatch.setattr(main, "_last_weather_fail", main._last_weather_fail - 900)
+    main._refresh_weather_cache(cfg)
+    assert len(aufrufe) == 2

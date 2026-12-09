@@ -1236,3 +1236,28 @@ def test_spare_budget_counts_the_battery_content_as_yesterdays_leftover():
     # darf kein Netzbezug entstehen.
     assert float(t["grid_import_w"].sum()) * 0.25 / 1000.0 < 0.2, (
         "das Guthaben darf keinen Netzbezug ausloesen")
+
+
+# ---- Pruefung vom 09.12.2026 ---------------------------------------------- #
+@pytest.mark.parametrize("stelle", [-1, 48])
+def test_solar_surplus_only_p10_survives_a_gap_in_p10(stelle):
+    """Ein einzelnes NaN in p10 (real: letzter Nacht-Slot) ergab eine NaN-
+    Schranke - PuLP warf "Invalid constraint RHS value: nan", der Zyklus
+    endete ohne Plan, solange die Luecke bestand. Der Optimierer fuellt p10
+    fuer sich selbst laengst auf; die Last-Schranke nahm die Rohreihe."""
+    from tests.test_optimizer import _pv_gauss
+
+    cfg = make_config()
+    pool = _pool_load(min_c=27.0, target=28.0)
+    pool.solar_surplus_only = "p10"
+    cfg.controllable_loads = [pool]
+    idx = _day_index("2026-06-10")
+    pv = _pv_gauss(idx, 9000.0)
+    p10 = np.asarray(pv, dtype=float) * 0.6
+    p10[stelle] = np.nan
+    inp = _inputs(idx, pv=pv, load=400.0, price=20.0, pv10_w=p10,
+                  soc=cfg.house_battery.max_soc_wh,
+                  ambient_temp_c=np.full(len(idx), 22.0),
+                  load_state={"pool": 26.0})
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(inp)
+    assert not res.infeasible, res.infeasible_reason

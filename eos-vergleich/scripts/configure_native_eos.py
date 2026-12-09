@@ -33,11 +33,20 @@ def annual_house_energy_kwh() -> float:
     latest_raw = connection.execute("SELECT MAX(ts) FROM house_load").fetchone()[0]
     latest = pd.Timestamp(latest_raw)
     since = (latest - timedelta(days=365)).isoformat()
-    watts = connection.execute(
-        "SELECT SUM(w) FROM house_load WHERE ts >= ? AND ts <= ?", (since, latest_raw)
-    ).fetchone()[0]
+    watts, samples = connection.execute(
+        "SELECT SUM(w), COUNT(w) FROM house_load WHERE ts >= ? AND ts <= ?",
+        (since, latest_raw),
+    ).fetchone()
     connection.close()
-    return round(float(watts or 0.0) * 0.25 / 1000.0, 1)
+    if not samples:
+        return 0.0
+    # Mittlere Leistung x 8760 h statt der blossen Summe: mit weniger als einem
+    # Jahr Historie (oder Luecken darin) war die Summe entsprechend zu klein,
+    # und EOS skalierte sein Lastprofil auf diesen Bruchteil. Bei kurzer
+    # Historie bleibt die Hochrechnung jahreszeitlich gefaerbt - sie liegt aber
+    # in der richtigen Groessenordnung. Ein volles Jahr ergibt denselben Wert
+    # wie bisher.
+    return round(float(watts) / samples * 8760.0 / 1000.0, 1)
 
 
 def main() -> None:

@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import mimetypes
 import os
+import socket
 import sqlite3
 import tempfile
+import threading
+import time
+import traceback
 import urllib.error
 import urllib.request
 import zlib
@@ -16,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -29,7 +34,20 @@ MICROEMS_DB = Path("/opt/ems/e3dc_history.sqlite")
 EOS_FORECAST_ARCHIVE = Path("/opt/eos/comparison/forecast_history.sqlite")
 HORIZON_HOURS = 48
 QUARTERS = HORIZON_HOURS * 4
-QUALITY_LOOKBACK_DAYS = 14
+# MicroEMS bewahrt die letzten 1000 Laeufe auf (write_debug_snapshot, rund
+# 10 Tage). Mit 14 Tagen nannte die Anzeige ein Fenster, dessen aelteste Tage
+# nie einen MicroEMS-Mitternachtsfahrplan haben konnten. Wer die Aufbewahrung
+# dort erhoeht, kann das Fenster hier nachziehen.
+QUALITY_LOOKBACK_DAYS = 10
+# Nur Rueckfall: gerechnet wird mit der Kapazitaet aus dem juengsten
+# MicroEMS-Lauf (siehe battery_capacity_wh). Der Wert war fest verdrahtet und
+# galt damit nur fuer die Anlage, fuer die der Vergleich gebaut wurde.
+DEFAULT_BATTERY_KWH = 20.6
+# Jeder Abruf kostet 6 EOS-Anfragen, 2 Dateischreibvorgaenge und - bei voller
+# Historie - rund 1,5 s CPU auf dem Pi. Der Leitstand ist ohne Anmeldung im
+# Netz; ein paar parallele Abrufe oder offene Tabs belegten sonst die Kerne
+# neben MILP und EOS. Die Daten aendern sich nur alle 15 Minuten.
+PAYLOAD_CACHE_SECONDS = 60.0
 
 EOS_SYSTEMS = (
     {
@@ -127,8 +145,26 @@ def _first_local_midnight_row(
     return issue_ts, payload
 
 
+def _note_unreadable(problems: list[str] | None, source: str, exc: Exception) -> None:
+    """Einen Lesefehler fuer die Fehlerliste des Leitstands festhalten.
+
+    Die Leser unten geben bei einem Fehler "keine Daten" zurueck - derselbe
+    Wert wie fuer einen Tag, an dem es wirklich noch nichts gibt. Kann der
+    Dienst die Historie gar nicht oeffnen (WAL-Modus + ProtectSystem=strict:
+    "unable to open database file"), blieb der Abschnitt Mitternachtsfahrplan
+    deshalb leer, ohne dass irgendwo ein Fehler stand. Ohne Pfad, weil die
+    Meldung unangemeldet im Netz lesbar ist.
+    """
+    if problems is None:
+        return
+    detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    message = f"{source} nicht lesbar ({type(exc).__name__}: {detail})"
+    if message not in problems:  # derselbe Fehler trifft jeden Tag des Fensters
+        problems.append(message)
+
+
 def _read_actual_dispatch_day(
-    database: Path, day: date, tz: ZoneInfo
+    database: Path, day: date, tz: ZoneInfo, problems: list[str] | None = None
 ) -> tuple[dict[str, dict[str, float]], int]:
     """Return hourly E3DC gross import mean power and SoC at the hour boundary."""
     start, _, end = _midnight_window(day, tz)
@@ -140,7 +176,8 @@ def _read_actual_dispatch_day(
              end.astimezone(timezone.utc).isoformat()),
         ).fetchall()
         connection.close()
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        _note_unreadable(problems, "MicroEMS-Istwerte", exc)
         return {}, 0
     buckets: dict[str, dict[str, float]] = {}
     valid_slots = 0
@@ -171,7 +208,7 @@ def _read_actual_dispatch_day(
 
 
 def _read_micro_midnight_dispatch(
-    database: Path, day: date, tz: ZoneInfo
+    database: Path, day: date, tz: ZoneInfo, problems: list[str] | None = None
 ) -> tuple[str | None, dict[str, dict[str, float]]]:
     """Read MicroEMS' first local-midnight dispatch from archived debug runs."""
     start, _, day_end = _midnight_window(day, tz)
@@ -182,7 +219,8 @@ def _read_micro_midnight_dispatch(
         ).fetchall()
         connection.close()
         row = _first_local_midnight_row(rows, day, tz)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        _note_unreadable(problems, "MicroEMS-Fahrpläne", exc)
         row = None
     if not row:
         return None, {}
@@ -241,8 +279,10 @@ def _read_micro_midnight_dispatch(
 
 
 def _read_eos_midnight_dispatch(
-    database: Path, system_id: str, day: date, tz: ZoneInfo
+    database: Path, system_id: str, day: date, tz: ZoneInfo,
+    problems: list[str] | None = None,
 ) -> tuple[str | None, dict[str, dict[str, float]]]:
+    # Vor dem ersten archivierten Stand gibt es die Datei nicht: kein Fehler.
     if not database.exists():
         return None, {}
     start, _, day_end = _midnight_window(day, tz)
@@ -254,7 +294,8 @@ def _read_eos_midnight_dispatch(
         ).fetchall()
         connection.close()
         row = _first_local_midnight_row(rows, day, tz)
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        _note_unreadable(problems, "EOS-Fahrplanarchiv", exc)
         row = None
     if not row:
         return None, {}
@@ -345,10 +386,13 @@ def build_forecast_quality(
     )
     captured_days = {system_id: 0 for system_id, _ in metadata}
     daily: list[dict[str, Any]] = []
+    problems: list[str] = []
     common_records: list[tuple[str, dict[str, dict[str, float]]]] = []
     for offset in range(1, max(1, int(lookback_days)) + 1):
         target_day = current.date() - timedelta(days=offset)
-        actual, actual_slots = _read_actual_dispatch_day(micro_db, target_day, tz)
+        actual, actual_slots = _read_actual_dispatch_day(
+            micro_db, target_day, tz, problems
+        )
         expected_slots = round(
             (_midnight_window(target_day, tz)[2].astimezone(timezone.utc)
              - _midnight_window(target_day, tz)[0].astimezone(timezone.utc))
@@ -356,12 +400,14 @@ def build_forecast_quality(
         )
         if actual_slots < expected_slots - 4 or len(actual) < 22:
             continue
-        micro_issue, micro = _read_micro_midnight_dispatch(micro_db, target_day, tz)
+        micro_issue, micro = _read_micro_midnight_dispatch(
+            micro_db, target_day, tz, problems
+        )
         import_issue, imported = _read_eos_midnight_dispatch(
-            eos_archive_db, "eos_import", target_day, tz
+            eos_archive_db, "eos_import", target_day, tz, problems
         )
         native_issue, native = _read_eos_midnight_dispatch(
-            eos_archive_db, "eos_native", target_day, tz
+            eos_archive_db, "eos_native", target_day, tz, problems
         )
         forecasts = {
             "microems": (micro_issue, micro),
@@ -457,6 +503,7 @@ def build_forecast_quality(
         "winnerIds": winner_ids,
         "systems": systems,
         "days": daily,
+        "errors": problems,
         "note": (
             "Verglichen wird der um Mitternacht festgelegte Fahrplan mit dem "
             "später gemessenen E3DC-Netzbezug und Batterie-SOC. Die Rangfolge "
@@ -525,6 +572,53 @@ def micro_intent(plan: dict[str, list[Any]], i: int, mode: str = "auto") -> str:
     return "Automatik"
 
 
+LEDGER_KEYS = (
+    ("costEur", 2), ("revenueEur", 2), ("netEur", 2), ("importKwh", 1),
+    ("exportKwh", 1), ("loadKwh", 1), ("pvKwh", 1), ("lossKwh", 1),
+)
+
+
+def _ledger_totals(rows: list[dict[str, float]]) -> dict[str, float | None]:
+    return {
+        key: number(sum(row[key] for row in rows), digits)
+        for key, digits in LEDGER_KEYS
+    }
+
+
+def apply_common_window_totals(systems: list[dict[str, Any]]) -> None:
+    """Die Bilanz aller Systeme ueber dieselben Zeitpunkte summieren.
+
+    Die Tabelle heisst "gemeinsame Betrachtung", jedes System wurde aber ueber
+    seine eigenen Zeilen summiert: MicroEMS ab seinem Laufbeginn ueber bis zu
+    192 Slots, EOS ueber die Stunden seiner Loesung. Kosten und Energien
+    verschieden langer oder gegeneinander versetzter Fenster sind nicht
+    vergleichbar. Ohne gemeinsame Zeitpunkte (oder mit nur einem System)
+    bleibt die eigene Bilanz stehen.
+    """
+    ledgers = [system.pop("_ledger", []) for system in systems]
+    if len(systems) < 2:
+        return
+    common = set.intersection(
+        *({point["t"] for point in system["points"]} for system in systems)
+    )
+    if not common:
+        return
+    for system, ledger in zip(systems, ledgers):
+        system["totals"] = _ledger_totals([
+            row for point, row in zip(system["points"], ledger)
+            if point["t"] in common
+        ])
+
+
+def battery_capacity_wh(payload: dict[str, Any]) -> float | None:
+    """Nutzbare Akkukapazitaet aus der Konfiguration im MicroEMS-Lauf."""
+    try:
+        capacity = number(payload["config"]["house_battery"]["capacity_wh"])
+    except (KeyError, TypeError):
+        return None
+    return capacity if capacity and capacity > 0 else None
+
+
 def normalize_microems() -> dict[str, Any]:
     payload = json.loads(MICROEMS_RUN.read_text(encoding="utf-8"))
     inputs = payload["inputs"]
@@ -532,7 +626,22 @@ def normalize_microems() -> dict[str, Any]:
     modes = payload.get("plan_mode") or []
     count = min(QUARTERS, len(inputs["index"]), *(len(v) for v in plan.values()))
     points: list[dict[str, Any]] = []
+    ledger: list[dict[str, float]] = []
     purchase = revenue = imported = exported = load = pv = losses = 0.0
+    capacity_wh = battery_capacity_wh(payload)
+    initial_soc_wh = number(inputs.get("initial_house_soc_wh"))
+    # MicroEMS schreibt je Slot den SoC am ENDE des Slots, EOS den zum Beginn
+    # der Stunde. Unverschoben lag die MicroEMS-Kurve einen Slot zu frueh
+    # (die Guete-Auswertung oben verschiebt aus demselben Grund). Der Stand
+    # am Beginn von Slot i ist der Endstand von Slot i-1, fuer den ersten
+    # Slot der gemessene Anfangsstand des Laufs.
+    soc_at_start: list[float | None] = [
+        None if capacity_wh is None or initial_soc_wh is None
+        else initial_soc_wh / capacity_wh * 100.0
+    ]
+    soc_at_start.extend(
+        number(plan["house_soc_percent"][i]) for i in range(max(0, count - 1))
+    )
 
     for i in range(count):
         grid_import = value(plan["grid_import_w"], i)
@@ -547,6 +656,16 @@ def normalize_microems() -> dict[str, Any]:
         pv += pv_w * 0.25 / 1000
         purchase += grid_import * 0.25 / 1000 * price / 100
         revenue += grid_export * 0.25 / 1000 * feedin / 100
+        ledger.append({
+            "costEur": grid_import * 0.25 / 1000 * price / 100,
+            "revenueEur": grid_export * 0.25 / 1000 * feedin / 100,
+            "netEur": value(plan.get("slot_cost_ct", []), i) / 100,
+            "importKwh": grid_import * 0.25 / 1000,
+            "exportKwh": grid_export * 0.25 / 1000,
+            "loadKwh": load_w * 0.25 / 1000,
+            "pvKwh": pv_w * 0.25 / 1000,
+            "lossKwh": 0.0,
+        })
         battery_w = (
             value(plan.get("batt_dc_charge_w", []), i)
             + value(plan.get("batt_ac_charge_w", []), i)
@@ -561,7 +680,7 @@ def normalize_microems() -> dict[str, Any]:
                 "gridImportKw": number(grid_import / 1000, 3),
                 "gridExportKw": number(grid_export / 1000, 3),
                 "batteryKw": number(battery_w / 1000, 3),
-                "socPct": number(value(plan["house_soc_percent"], i), 2),
+                "socPct": number(soc_at_start[i], 2),
                 "priceCt": number(price, 3),
                 "intent": micro_intent(
                     plan, i, mode=str(modes[i]) if i < len(modes) else "auto"
@@ -583,7 +702,11 @@ def normalize_microems() -> dict[str, Any]:
         "statusText": payload.get("status", "unbekannt"),
         "generatedAt": iso_utc(payload.get("generated", inputs["index"][0])),
         "cached": False,
+        "batteryCapacityKwh": (
+            None if capacity_wh is None else number(capacity_wh / 1000, 3)
+        ),
         "points": points,
+        "_ledger": ledger,
         "totals": {
             "costEur": number(purchase, 2),
             "revenueEur": number(revenue, 2),
@@ -649,21 +772,36 @@ def eos_intent(
     return "Halten"
 
 
-def normalize_eos(system: dict[str, str]) -> dict[str, Any]:
+def normalize_eos(
+    system: dict[str, str], battery_capacity_kwh: float | None = None
+) -> dict[str, Any]:
     solution, genetic, health, cached, fetch_error = load_eos(system)
     solution_rows = solution["solution"]["data"]
     prediction_rows = solution["prediction"]["data"]
-    timestamps = sorted(solution_rows, key=parse_datetime)[:HORIZON_HOURS]
+    ordered = sorted(solution_rows, key=parse_datetime)
+    timestamps = ordered[:HORIZON_HOURS]
     points: list[dict[str, Any]] = []
+    ledger: list[dict[str, float]] = []
     imported = exported = load = pv = costs = revenue = losses = 0.0
-    previous_soc: float | None = None
+    capacity_kwh = battery_capacity_kwh or DEFAULT_BATTERY_KWH
+
+    def soc_percent(timestamp: str) -> float:
+        return (number(solution_rows[timestamp].get("battery1_soc_factor")) or 0) * 100
 
     for row_index, timestamp in enumerate(timestamps):
         row = solution_rows[timestamp]
         prediction = prediction_rows.get(timestamp, {})
-        soc = (number(row.get("battery1_soc_factor")) or 0) * 100
-        battery_kw = 0.0 if previous_soc is None else (soc - previous_soc) / 100 * 20.6
-        previous_soc = soc
+        soc = soc_percent(timestamp)
+        # EOS meldet den SoC zum BEGINN der Stunde (siehe
+        # _read_eos_midnight_dispatch). Der Fluss dieser Stunde ist deshalb
+        # die Differenz zum NAECHSTEN Stand. Gegen den vorigen gerechnet
+        # erschienen Fluss und Absicht ("PV-Laden"/"Entladen") eine Stunde zu
+        # spaet, die erste Stunde stand immer auf 0. Fuer die letzte Zeile
+        # der Loesung gibt es keinen Folgestand - dann entscheiden die Gene.
+        battery_kw = (
+            (soc_percent(ordered[row_index + 1]) - soc) / 100 * capacity_kwh
+            if row_index + 1 < len(ordered) else None
+        )
         load_wh = number(row.get("load_energy_wh")) or 0
         import_wh = number(row.get("grid_consumption_energy_wh")) or 0
         export_wh = number(row.get("grid_feedin_energy_wh")) or 0
@@ -686,6 +824,18 @@ def normalize_eos(system: dict[str, str]) -> dict[str, Any]:
             battery_kw=battery_kw,
         )
         for quarter in range(4):
+            # Stundenwerte gleichmaessig auf die vier gehaltenen Viertelstunden.
+            ledger.append({
+                "costEur": (number(row.get("costs_amt")) or 0) / 4,
+                "revenueEur": (number(row.get("revenue_amt")) or 0) / 4,
+                "netEur": ((number(row.get("costs_amt")) or 0)
+                           - (number(row.get("revenue_amt")) or 0)) / 4,
+                "importKwh": import_wh / 4000,
+                "exportKwh": export_wh / 4000,
+                "loadKwh": load_wh / 4000,
+                "pvKwh": pv_wh / 4000,
+                "lossKwh": (number(row.get("losses_energy_wh")) or 0) / 4000,
+            })
             points.append(
                 {
                     "t": iso_utc(base + timedelta(minutes=15 * quarter)),
@@ -717,6 +867,7 @@ def normalize_eos(system: dict[str, str]) -> dict[str, Any]:
         "cached": cached,
         "fetchError": fetch_error if cached else None,
         "points": points[:QUARTERS],
+        "_ledger": ledger[:QUARTERS],
         "totals": {
             "costEur": number(costs, 2),
             "revenueEur": number(revenue, 2),
@@ -782,11 +933,15 @@ def build_payload() -> dict[str, Any]:
     errors: list[str] = []
     for system in EOS_SYSTEMS:
         try:
-            systems.append(normalize_eos(system))
+            systems.append(
+                normalize_eos(system, systems[0].get("batteryCapacityKwh"))
+            )
         except Exception as exc:  # keep the dashboard useful if one engine is down
             errors.append(f"{system['shortName']}: {exc}")
+    apply_common_window_totals(systems)
     try:
         quality = build_forecast_quality()
+        errors.extend(f"Prognosegüte: {message}" for message in quality.get("errors", []))
     except Exception as exc:
         quality = {
             "lookbackDays": QUALITY_LOOKBACK_DAYS,
@@ -817,8 +972,109 @@ def build_payload() -> dict[str, Any]:
     }
 
 
+_payload_lock = threading.Lock()
+_payload_cache: dict[str, Any] = {}
+
+
+def cached_payload(now_fn: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """build_payload() hoechstens einmal je PAYLOAD_CACHE_SECONDS ausfuehren.
+
+    Die Sperre bleibt waehrend der Berechnung gehalten: gleichzeitige Abrufe
+    warten auf das eine Ergebnis, statt jeder fuer sich zu rechnen. Ein
+    Fehlschlag wird nicht gespeichert - der naechste Abruf versucht es neu.
+    """
+    with _payload_lock:
+        built_at = _payload_cache.get("at")
+        if built_at is None or now_fn() - built_at >= PAYLOAD_CACHE_SECONDS:
+            payload = build_payload()
+            _payload_cache["payload"] = payload
+            _payload_cache["at"] = now_fn()
+        return _payload_cache["payload"]
+
+
+# Namensendungen, die nur im eigenen Netz aufloesbar sind (siehe host_allowed).
+_LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal",
+                   ".intranet", ".localdomain", ".fritz.box")
+
+
+def _own_name() -> str:
+    try:
+        return socket.gethostname().strip().lower().rstrip(".")
+    except OSError:
+        return ""
+
+
+def host_allowed(host: str, extra: Iterable[str] = ()) -> bool:
+    """Ist der ``Host``-Header ein Name, unter dem der Leitstand zu Recht
+    angesprochen wird? Schutz gegen DNS-Rebinding.
+
+    Beim Rebinding laesst eine fremde Webseite ihren EIGENEN Namen auf die
+    Adresse des Pi zeigen; der Browser eines Geraets im Heimnetz liest den
+    Leitstand dann fuer sie aus. Dafuer braucht der Angreifer einen Namen,
+    den er selbst im DNS verwaltet. Durchgelassen wird, was das nicht sein
+    kann - dieselbe Regel wie im MicroEMS-Dashboard (ems/dashboard_server.py):
+
+      * kein Host-Header (Geraete ohne Browser, HTTP/1.0),
+      * IP-Adressen,
+      * einteilige Namen (``localhost``, ``homepi``) und der eigene Rechnername,
+      * Namen mit rein lokaler Endung (``.local``, ``.fritz.box``, ``.lan`` ...),
+      * was in ``EMS_COMPARE_ALLOWED_HOSTS`` steht (kommagetrennt, ``*`` =
+        alles, etwa hinter einem Reverse-Proxy mit eigenem Namen).
+    """
+    name = (host or "").strip().lower()
+    if not name:
+        return True
+    if name.startswith("["):                 # [IPv6]:port
+        name = name[1:].split("]", 1)[0]
+    elif name.count(":") == 1:               # name:port / IPv4:port
+        name = name.rsplit(":", 1)[0]
+    name = name.rstrip(".")
+    allowed = {str(entry).strip().lower().rstrip(".") for entry in extra}
+    if "*" in allowed or name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    if "." not in name or name == _own_name():
+        return True
+    return name.endswith(_LOCAL_SUFFIXES)
+
+
+def _extra_hosts() -> list[str]:
+    return [
+        entry for entry in
+        os.environ.get("EMS_COMPARE_ALLOWED_HOSTS", "").split(",") if entry.strip()
+    ]
+
+
+_rejected_hosts: set[str] = set()
+
+
 class Handler(SimpleHTTPRequestHandler):
     server_version = "EMSComparison/1.0"
+    # Ohne Zeitgrenze haelt jede geoeffnete, aber stumme Verbindung dauerhaft
+    # einen Thread des Dienstes. Gilt nur fuer das Lesen/Schreiben am Socket,
+    # nicht fuer die Rechenzeit einer Antwort.
+    timeout = 30
+
+    def host_ok(self) -> bool:
+        host = self.headers.get("Host") or ""
+        if host_allowed(host, _extra_hosts()):
+            return True
+        # Einmal je Name ins Journal, damit ein zu Unrecht abgewiesener Name
+        # auffindbar ist; begrenzt, weil der Wert vom Aufrufer kommt.
+        if host not in _rejected_hosts and len(_rejected_hosts) < 50:
+            _rejected_hosts.add(host)
+            print(
+                f"Rejected request with foreign Host header {host[:200]!r}; "
+                "add the name to EMS_COMPARE_ALLOWED_HOSTS if it is legitimate."
+            )
+        self.send_error(
+            HTTPStatus.FORBIDDEN, "Host name not allowed (EMS_COMPARE_ALLOWED_HOSTS)"
+        )
+        return False
 
     def end_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -844,12 +1100,22 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if not self.host_ok():
+            return
         path = urlparse(self.path).path
         if path == "/api/comparison":
             try:
-                self.send_json(build_payload())
+                self.send_json(cached_payload())
             except Exception as exc:
-                self.send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                # Der Fehlertext enthaelt Pfade und interne Adressen und ging
+                # an jeden, der die Seite abruft. Einzelheiten ins Journal.
+                print(f"Comparison payload failed: {exc!r}")
+                traceback.print_exc()
+                self.send_json(
+                    {"error": "Vergleich konnte nicht berechnet werden "
+                              f"({type(exc).__name__}); Einzelheiten im Journal."},
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
             return
         if path == "/health":
             self.send_json({"status": "alive"})
@@ -869,6 +1135,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_HEAD(self) -> None:
+        if not self.host_ok():
+            return
         path = urlparse(self.path).path
         if path == "/":
             path = "/index.html"

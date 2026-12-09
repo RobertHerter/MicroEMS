@@ -11,6 +11,7 @@ Schlüssel = UTC-ISO-Zeitstempel (monoton, DST-sicher). Werte = W (Mittel des
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import logging
 import os
@@ -76,6 +77,18 @@ def connect(path: str, *, timeout: float = BUSY_TIMEOUT_S) -> sqlite3.Connection
         con.close()
         raise
     return con
+
+
+def solcast_key_id(api_key) -> str:
+    """Kennwert eines Solcast-Schluessels fuer das Abruf-Protokoll.
+
+    Der Budgetzaehler braucht nur "derselbe Schluessel wie vorhin". Im Klartext
+    gespeichert reiste der Schluessel mit jeder Kopie der Historie -
+    Auswertungen, DB-Sicherungen."""
+    text = str(api_key or "")
+    if text.startswith("sha256:"):
+        return text
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
 def _con(path: str) -> sqlite3.Connection:
@@ -311,6 +324,13 @@ def _schema(con: sqlite3.Connection) -> None:
     con.execute("CREATE TABLE IF NOT EXISTS calibration_history ("
                 " ts TEXT PRIMARY KEY, report_json TEXT NOT NULL,"
                 " profile_json TEXT NOT NULL)")
+    # Migration: Solcast-Schluessel im Abruf-Protokoll durch ihren Kennwert
+    # ersetzen (siehe solcast_key_id). Der Zaehler laeuft nahtlos weiter.
+    for (klartext,) in con.execute(
+            "SELECT DISTINCT api_key FROM solcast_log WHERE api_key IS NOT NULL "
+            "AND api_key NOT LIKE 'sha256:%'").fetchall():
+        con.execute("UPDATE solcast_log SET api_key=? WHERE api_key=?",
+                    (solcast_key_id(klartext), klartext))
     con.commit()
 
 
@@ -320,24 +340,28 @@ def write_forecast_accuracy(path: str, day: str, acc: dict) -> None:
     pv = acc.get("pv") or {}
     load = acc.get("load") or {}
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO forecast_accuracy_daily VALUES(?,?,?,?,?,?,?,?)",
-        (str(day), pd.Timestamp.now(tz="UTC").isoformat(),
-         pv.get("wape_pct"), pv.get("bias_w"), int(pv.get("n") or 0),
-         load.get("wape_pct"), load.get("bias_w"), int(load.get("n") or 0)))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO forecast_accuracy_daily VALUES(?,?,?,?,?,?,?,?)",
+            (str(day), pd.Timestamp.now(tz="UTC").isoformat(),
+             pv.get("wape_pct"), pv.get("bias_w"), int(pv.get("n") or 0),
+             load.get("wape_pct"), load.get("bias_w"), int(load.get("n") or 0)))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_forecast_accuracy(path: str, days: int = 30) -> list:
     """Letzte `days` Tages-Prognosegüte-Punkte (aufsteigend) für den Trend."""
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT day, pv_wape, pv_bias_w, load_wape, load_bias_w"
-            " FROM forecast_accuracy_daily ORDER BY day DESC LIMIT ?",
-            (int(days),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT day, pv_wape, pv_bias_w, load_wape, load_bias_w"
+                " FROM forecast_accuracy_daily ORDER BY day DESC LIMIT ?",
+                (int(days),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     cols = ["day", "pv_wape", "pv_bias_w", "load_wape", "load_bias_w"]
@@ -352,23 +376,27 @@ def write_calibration_snapshot(path: str, generated, report: dict,
         stamp = stamp.tz_localize("UTC")
     stamp = stamp.tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute(
-        "INSERT OR IGNORE INTO calibration_history"
-        "(ts,report_json,profile_json) VALUES(?,?,?)",
-        (stamp, json.dumps(report or {}, default=str, separators=(",", ":")),
-         json.dumps(profile or {}, default=str, separators=(",", ":"))))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO calibration_history"
+            "(ts,report_json,profile_json) VALUES(?,?,?)",
+            (stamp, json.dumps(report or {}, default=str, separators=(",", ":")),
+             json.dumps(profile or {}, default=str, separators=(",", ":"))))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_calibration_history(path: str, limit: int = 26) -> list:
     """Letzte Kalibrierungsstände chronologisch aufsteigend lesen."""
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts,report_json,profile_json FROM calibration_history "
-            "ORDER BY ts DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts,report_json,profile_json FROM calibration_history "
+                "ORDER BY ts DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     out = []
@@ -388,10 +416,12 @@ def latest_forecast_accuracy_day(path: str) -> Optional[str]:
     """Jüngster gespeicherter Prognosegüte-Tag (YYYY-MM-DD) oder None."""
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT day FROM forecast_accuracy_daily ORDER BY day DESC LIMIT 1"
-        ).fetchone()
-        con.close()
+        try:
+            row = con.execute(
+                "SELECT day FROM forecast_accuracy_daily ORDER BY day DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     return row[0] if row else None
@@ -401,21 +431,23 @@ def latest_pv_forecast_issue(path: str, sources=None) -> Optional[pd.Timestamp]:
     """Erstellungszeit der ältesten Komponente des jüngsten PV-Quellsatzes."""
     try:
         con = _con(path)
-        srcs = list(dict.fromkeys(sources or []))
-        if srcs:
-            marks = ",".join("?" for _ in srcs)
-            rows = con.execute(
-                f"SELECT source, MAX(issue_ts) FROM pv_forecast_archive "
-                f"WHERE source IN ({marks}) GROUP BY source", srcs).fetchall()
-            if len(rows) != len(srcs):
-                value = None
+        try:
+            srcs = list(dict.fromkeys(sources or []))
+            if srcs:
+                marks = ",".join("?" for _ in srcs)
+                rows = con.execute(
+                    f"SELECT source, MAX(issue_ts) FROM pv_forecast_archive "
+                    f"WHERE source IN ({marks}) GROUP BY source", srcs).fetchall()
+                if len(rows) != len(srcs):
+                    value = None
+                else:
+                    value = min(row[1] for row in rows if row[1])
             else:
-                value = min(row[1] for row in rows if row[1])
-        else:
-            row = con.execute(
-                "SELECT MAX(issue_ts) FROM pv_forecast_archive").fetchone()
-            value = row[0] if row else None
-        con.close()
+                row = con.execute(
+                    "SELECT MAX(issue_ts) FROM pv_forecast_archive").fetchone()
+                value = row[0] if row else None
+        finally:
+            con.close()
     except Exception:
         value = None
     return pd.Timestamp(value) if value else None
@@ -424,10 +456,12 @@ def latest_pv_forecast_issue(path: str, sources=None) -> Optional[pd.Timestamp]:
 def latest_weather_forecast_issue(path: str) -> Optional[pd.Timestamp]:
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT MAX(issue_ts) FROM weather_forecast_archive").fetchone()
-        con.close()
-        return pd.Timestamp(row[0]) if row and row[0] else None
+        try:
+            row = con.execute(
+                "SELECT MAX(issue_ts) FROM weather_forecast_archive").fetchone()
+            return pd.Timestamp(row[0]) if row and row[0] else None
+        finally:
+            con.close()
     except Exception:
         return None
 
@@ -435,10 +469,12 @@ def latest_weather_forecast_issue(path: str) -> Optional[pd.Timestamp]:
 def read_pv_source_selection(path: str) -> Optional[dict]:
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT ts, selected, selected_since, reason, metrics_json "
-            "FROM pv_source_selection ORDER BY ts DESC LIMIT 1").fetchone()
-        con.close()
+        try:
+            row = con.execute(
+                "SELECT ts, selected, selected_since, reason, metrics_json "
+                "FROM pv_source_selection ORDER BY ts DESC LIMIT 1").fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     if not row:
@@ -457,32 +493,36 @@ def write_pv_source_selection(path: str, ts, selected: str, reason: str,
     since = (previous.get("selected_since") if previous and
              previous.get("selected") == selected else now_iso)
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO pv_source_selection VALUES(?,?,?,?,?)",
-        (now_iso, str(selected), since, str(reason),
-         json.dumps(metrics or {}, separators=(",", ":"))))
-    con.commit()
-    con.close()
-    return {"ts": now_iso, "selected": selected, "selected_since": since,
-            "reason": reason, "metrics": metrics}
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO pv_source_selection VALUES(?,?,?,?,?)",
+            (now_iso, str(selected), since, str(reason),
+             json.dumps(metrics or {}, separators=(",", ":"))))
+        con.commit()
+        return {"ts": now_iso, "selected": selected, "selected_since": since,
+                "reason": reason, "metrics": metrics}
+    finally:
+        con.close()
 
 
 def write_savings_validated(path: str, day: str, r: dict) -> None:
     """Eine gegen die Zähler validierte Tagesersparnis ablegen (idempotent je
     Kalendertag). r = reconcile()-Ergebnis (savings_validate)."""
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO savings_validated VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (str(day), pd.Timestamp(r.get("computed_ts")).isoformat()
-         if r.get("computed_ts") else None,
-         int(r.get("n_slots", 0)),
-         r["meter"]["import_kwh"], r["meter"]["export_kwh"],
-         r["meter"]["net_cost_eur"], r["baseline"]["net_cost_eur"],
-         r["saved_eur"], (r.get("tracker") or {}).get("cost_delta_eur"),
-         1 if r["balance"]["ok"] else 0,
-         r["baseline"].get("end_soc_wh")))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO savings_validated VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (str(day), pd.Timestamp(r.get("computed_ts")).isoformat()
+             if r.get("computed_ts") else None,
+             int(r.get("n_slots", 0)),
+             r["meter"]["import_kwh"], r["meter"]["export_kwh"],
+             r["meter"]["net_cost_eur"], r["baseline"]["net_cost_eur"],
+             r["saved_eur"], (r.get("tracker") or {}).get("cost_delta_eur"),
+             1 if r["balance"]["ok"] else 0,
+             r["baseline"].get("end_soc_wh")))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_savings_baseline_soc(path: str, day: str) -> Optional[float]:
@@ -490,9 +530,11 @@ def read_savings_baseline_soc(path: str, day: str) -> Optional[float]:
     durchgehenden Ohne-EMS-Bilanz über Tagesgrenzen. None, wenn nicht vorhanden."""
     try:
         con = _con(path)
-        row = con.execute("SELECT baseline_end_soc_wh FROM savings_validated "
-                          "WHERE day = ?", (str(day),)).fetchone()
-        con.close()
+        try:
+            row = con.execute("SELECT baseline_end_soc_wh FROM savings_validated "
+                              "WHERE day = ?", (str(day),)).fetchone()
+        finally:
+            con.close()
     except Exception:
         return None
     return float(row[0]) if row and row[0] is not None else None
@@ -502,18 +544,20 @@ def read_savings_validated(path: str, start_day: Optional[str] = None) -> pd.Dat
     """Validierte Tagesersparnisse (optional ab start_day, YYYY-MM-DD) lesen."""
     try:
         con = _con(path)
-        if start_day:
-            rows = con.execute(
-                "SELECT day, n_slots, import_kwh, export_kwh, meter_cost_eur,"
-                " baseline_cost_eur, saved_eur, tracker_delta_eur, balance_ok"
-                " FROM savings_validated WHERE day >= ? ORDER BY day",
-                (str(start_day),)).fetchall()
-        else:
-            rows = con.execute(
-                "SELECT day, n_slots, import_kwh, export_kwh, meter_cost_eur,"
-                " baseline_cost_eur, saved_eur, tracker_delta_eur, balance_ok"
-                " FROM savings_validated ORDER BY day").fetchall()
-        con.close()
+        try:
+            if start_day:
+                rows = con.execute(
+                    "SELECT day, n_slots, import_kwh, export_kwh, meter_cost_eur,"
+                    " baseline_cost_eur, saved_eur, tracker_delta_eur, balance_ok"
+                    " FROM savings_validated WHERE day >= ? ORDER BY day",
+                    (str(start_day),)).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT day, n_slots, import_kwh, export_kwh, meter_cost_eur,"
+                    " baseline_cost_eur, saved_eur, tracker_delta_eur, balance_ok"
+                    " FROM savings_validated ORDER BY day").fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     cols = ["day", "n_slots", "import_kwh", "export_kwh", "meter_cost_eur",
@@ -525,25 +569,29 @@ def write_solver_run(path: str, ts, result) -> None:
     """Solver-Lauf persistent sichern (auch ueber Dienstneustarts hinweg)."""
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO solver_runs VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (key, float(result.solver_seconds), float(result.solver_polish_seconds),
-         int(result.solver_slots), int(result.solver_variables),
-         int(result.solver_binaries), int(result.solver_constraints),
-         str(result.status), int(bool(result.solver_hit_limit)),
-         int(bool(result.solver_warm_start)), result.solver_mip_gap))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO solver_runs VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (key, float(result.solver_seconds), float(result.solver_polish_seconds),
+             int(result.solver_slots), int(result.solver_variables),
+             int(result.solver_binaries), int(result.solver_constraints),
+             str(result.status), int(bool(result.solver_hit_limit)),
+             int(bool(result.solver_warm_start)), result.solver_mip_gap))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_solver_runs(path: str, limit: int = 24) -> list[dict]:
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, seconds, polish_seconds, slots, variables, binaries, "
-            "constraints_count, status, hit_limit, warm_start, mip_gap "
-            "FROM solver_runs ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, seconds, polish_seconds, slots, variables, binaries, "
+                "constraints_count, status, hit_limit, warm_start, mip_gap "
+                "FROM solver_runs ORDER BY ts DESC LIMIT ?", (int(limit),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     names = ("ts", "seconds", "polish_seconds", "slots", "variables",
@@ -644,31 +692,33 @@ def write_execution_plan(path: str, issued_at, table: pd.DataFrame,
         if value is not None and pd.notna(value):
             previous_soc = float(value)
     con = _con(path)
-    replace_rows = []
-    for values in rows:
-        target = pd.Timestamp(values[0])
-        issued = pd.Timestamp(values[1])
-        if target <= issued:
-            existing = con.execute(
-                "SELECT issued_at FROM execution_plan WHERE ts=?",
-                (values[0],)).fetchone()
-            # Ein Eintrag aus einem früheren Slot war nur eine Zukunftsplanung
-            # und darf beim tatsächlichen Slotbeginn einmal ersetzt werden.
-            # Ein Plan, der bereits innerhalb des Zielslots publiziert wurde,
-            # bleibt dagegen als historisches Soll unverändert.
-            if existing:
-                previous_issue = pd.Timestamp(existing[0])
-                if previous_issue >= target:
-                    continue
-        replace_rows.append(values)
-    con.executemany(
-        "INSERT OR REPLACE INTO execution_plan("
-        "ts,issued_at,grid_w,battery_w,soc,mode,charge_limit_w,"
-        "discharge_limit_w,grid_charge_w,details_json) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)", replace_rows)
-    con.commit()
-    con.close()
-    return len(replace_rows)
+    try:
+        replace_rows = []
+        for values in rows:
+            target = pd.Timestamp(values[0])
+            issued = pd.Timestamp(values[1])
+            if target <= issued:
+                existing = con.execute(
+                    "SELECT issued_at FROM execution_plan WHERE ts=?",
+                    (values[0],)).fetchone()
+                # Ein Eintrag aus einem früheren Slot war nur eine Zukunftsplanung
+                # und darf beim tatsächlichen Slotbeginn einmal ersetzt werden.
+                # Ein Plan, der bereits innerhalb des Zielslots publiziert wurde,
+                # bleibt dagegen als historisches Soll unverändert.
+                if existing:
+                    previous_issue = pd.Timestamp(existing[0])
+                    if previous_issue >= target:
+                        continue
+            replace_rows.append(values)
+        con.executemany(
+            "INSERT OR REPLACE INTO execution_plan("
+            "ts,issued_at,grid_w,battery_w,soc,mode,charge_limit_w,"
+            "discharge_limit_w,grid_charge_w,details_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)", replace_rows)
+        con.commit()
+        return len(replace_rows)
+    finally:
+        con.close()
 
 
 def read_grid_charge_run_wh(path: str, now, slot_minutes: int) -> float:
@@ -687,10 +737,12 @@ def read_grid_charge_run_wh(path: str, now, slot_minutes: int) -> float:
     cutoff = floor_time(current, f"{minutes}min").tz_convert("UTC")
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, grid_charge_w FROM execution_plan WHERE ts<? "
-            "ORDER BY ts DESC LIMIT 192", (cutoff.isoformat(),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, grid_charge_w FROM execution_plan WHERE ts<? "
+                "ORDER BY ts DESC LIMIT 192", (cutoff.isoformat(),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         return 0.0
     total = 0.0
@@ -708,12 +760,14 @@ def read_execution_plan_slot(path: str, ts) -> Optional[dict]:
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT issued_at, grid_w, battery_w, soc, mode, charge_limit_w, "
-            "discharge_limit_w, grid_charge_w, details_json "
-            "FROM execution_plan WHERE ts=?",
-            (key,)).fetchone()
-        con.close()
+        try:
+            row = con.execute(
+                "SELECT issued_at, grid_w, battery_w, soc, mode, charge_limit_w, "
+                "discharge_limit_w, grid_charge_w, details_json "
+                "FROM execution_plan WHERE ts=?",
+                (key,)).fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     if not row:
@@ -738,12 +792,14 @@ def read_execution_plan_range(path: str, start, end, tz: str) -> pd.DataFrame:
     finish = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts,issued_at,grid_w,battery_w,soc,mode,charge_limit_w,"
-            "discharge_limit_w,grid_charge_w,details_json "
-            "FROM execution_plan WHERE ts>=? AND ts<? ORDER BY ts",
-            (begin, finish)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts,issued_at,grid_w,battery_w,soc,mode,charge_limit_w,"
+                "discharge_limit_w,grid_charge_w,details_json "
+                "FROM execution_plan WHERE ts>=? AND ts<? ORDER BY ts",
+                (begin, finish)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     records = []
@@ -803,11 +859,13 @@ def read_optimizer_forecast_origins(path: str, start, end, tz: str,
     finish = pd.Timestamp(end).tz_convert("UTC")
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT issue_ts,payload FROM optimizer_forecast_snapshots "
-            "WHERE issue_ts>=? AND issue_ts<? ORDER BY issue_ts",
-            (begin.isoformat(), finish.isoformat())).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT issue_ts,payload FROM optimizer_forecast_snapshots "
+                "WHERE issue_ts>=? AND issue_ts<? ORDER BY issue_ts",
+                (begin.isoformat(), finish.isoformat())).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     freq = f"{max(1, int(slot_minutes))}min"
@@ -847,25 +905,29 @@ def write_execution_audit(path: str, ts, audit: dict) -> None:
     if checked.tzinfo is None:
         checked = checked.tz_localize("UTC")
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO execution_audit VALUES(?,?,?,?,?,?,?,?)",
-        (key, checked.tz_convert("UTC").isoformat(), int(bool(audit.get("ok"))),
-         str(audit.get("state", "unknown")), str(audit.get("message", "")),
-         json.dumps(audit.get("planned") or {}, separators=(",", ":")),
-         json.dumps(audit.get("actual") or {}, separators=(",", ":")),
-         json.dumps(audit.get("deviations") or {}, separators=(",", ":"))))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO execution_audit VALUES(?,?,?,?,?,?,?,?)",
+            (key, checked.tz_convert("UTC").isoformat(), int(bool(audit.get("ok"))),
+             str(audit.get("state", "unknown")), str(audit.get("message", "")),
+             json.dumps(audit.get("planned") or {}, separators=(",", ":")),
+             json.dumps(audit.get("actual") or {}, separators=(",", ":")),
+             json.dumps(audit.get("deviations") or {}, separators=(",", ":"))))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_execution_audits(path: str, limit: int = 8) -> list[dict]:
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, checked_at, ok, state, message, planned_json, actual_json, "
-            "deviations_json FROM execution_audit ORDER BY ts DESC LIMIT ?",
-            (int(limit),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, checked_at, ok, state, message, planned_json, actual_json, "
+                "deviations_json FROM execution_audit ORDER BY ts DESC LIMIT ?",
+                (int(limit),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     return [{"ts": r[0], "checked_at": r[1], "ok": bool(r[2]),
@@ -879,13 +941,15 @@ def write_last_control(path: str, ts, mapping: Dict[str, float]) -> None:
     """Aktuellen Steuerbefehl (Slot-Zeitstempel + Feld->Wert) sichern."""
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute(
-        "INSERT INTO last_control(id, ts, cmd_json) VALUES(1, ?, ?) "
-        "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, cmd_json=excluded.cmd_json",
-        (key, json.dumps({k: (None if v is None else float(v))
-                          for k, v in mapping.items()})))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT INTO last_control(id, ts, cmd_json) VALUES(1, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, cmd_json=excluded.cmd_json",
+            (key, json.dumps({k: (None if v is None else float(v))
+                              for k, v in mapping.items()})))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_last_control(path: str, tz: str):
@@ -893,8 +957,10 @@ def read_last_control(path: str, tz: str):
     (None, None)."""
     try:
         con = _con(path)
-        row = con.execute("SELECT ts, cmd_json FROM last_control WHERE id=1").fetchone()
-        con.close()
+        try:
+            row = con.execute("SELECT ts, cmd_json FROM last_control WHERE id=1").fetchone()
+        finally:
+            con.close()
     except Exception:
         return None, None
     if not row or not row[0]:
@@ -913,27 +979,31 @@ def write_control_verification(path: str, status: dict) -> None:
         ts = ts.tz_localize("UTC")
     ok = status.get("ok")
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO control_verification("
-        "ts, ok, state, mode, message, expected_json, actual_json) "
-        "VALUES(?,?,?,?,?,?,?)",
-        (ts.tz_convert("UTC").isoformat(), None if ok is None else int(bool(ok)),
-         str(status.get("state", "unknown")), str(status.get("mode", "")),
-         str(status.get("message", "")),
-         json.dumps(status.get("expected") or {}, separators=(",", ":")),
-         json.dumps(status.get("actual") or {}, separators=(",", ":"))))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO control_verification("
+            "ts, ok, state, mode, message, expected_json, actual_json) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (ts.tz_convert("UTC").isoformat(), None if ok is None else int(bool(ok)),
+             str(status.get("state", "unknown")), str(status.get("mode", "")),
+             str(status.get("message", "")),
+             json.dumps(status.get("expected") or {}, separators=(",", ":")),
+             json.dumps(status.get("actual") or {}, separators=(",", ":"))))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_latest_control_verification(path: str, tz: str):
     """Letzte E3DC-Rücklesebestätigung oder ``None`` lesen."""
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT ts, ok, state, mode, message, expected_json, actual_json "
-            "FROM control_verification ORDER BY ts DESC LIMIT 1").fetchone()
-        con.close()
+        try:
+            row = con.execute(
+                "SELECT ts, ok, state, mode, message, expected_json, actual_json "
+                "FROM control_verification ORDER BY ts DESC LIMIT 1").fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     if not row:
@@ -951,44 +1021,55 @@ _ACTUAL_FIELD = {"pv_generation": "pv_w", "house_consumption": "house_w",
                  "battery_soc": "soc"}
 
 
-def write_actuals(path: str, ts, live: dict) -> None:
-    """Einen Live-Snapshot (aus rscp.read_live) beim Slot-Zeitstempel ablegen."""
+def write_actuals(path: str, ts, live: dict, keep_soc: bool = False) -> None:
+    """Einen Live-Snapshot (aus rscp.read_live) beim Slot-Zeitstempel ablegen.
+
+    ``keep_soc``: einen schon gespeicherten SoC des Slots NICHT ersetzen. Der
+    Zyklus schreibt unter dem Slotbeginn, liest aber zur Wanduhr - eine
+    Neuberechnung mitten im Slot machte aus dem Slot-Start-SoC sonst den Wert
+    von z.B. :13 (bei 9 kW rund 9 Prozentpunkte daneben). Die Leistungsspalten
+    werden weiter aktualisiert; ``settle_actual_slots`` ersetzt sie spaeter
+    ohnehin durch das Slotmittel."""
     if not live:
         return
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
+    soc_sql = ("soc=COALESCE(actuals.soc, excluded.soc)" if keep_soc
+               else "soc=excluded.soc")
     con = _con(path)
-    con.execute(
-        "INSERT INTO actuals(ts, pv_w, house_w, grid_w, battery_w, soc) "
-        "VALUES(?,?,?,?,?,?) ON CONFLICT(ts) DO UPDATE SET "
-        "pv_w=excluded.pv_w, house_w=excluded.house_w, grid_w=excluded.grid_w, "
-        "battery_w=excluded.battery_w, soc=excluded.soc",
-        (key, live.get("pv_w"), live.get("house_load_w"), live.get("grid_w"),
-         live.get("battery_w"), live.get("soc_percent")))
-    con.execute(
-        "INSERT INTO battery_diagnostics("
-        "ts,soc_operational,soc_ems,rsoc_real,usable_capacity_ah,"
-        "usable_remaining_capacity_ah,full_charge_capacity_ah,"
-        "remaining_capacity_ah,voltage_v,current_a,specified_capacity_wh,"
-        "soc_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-        "ON CONFLICT(ts) DO UPDATE SET "
-        "soc_operational=excluded.soc_operational,soc_ems=excluded.soc_ems,"
-        "rsoc_real=excluded.rsoc_real,"
-        "usable_capacity_ah=excluded.usable_capacity_ah,"
-        "usable_remaining_capacity_ah=excluded.usable_remaining_capacity_ah,"
-        "full_charge_capacity_ah=excluded.full_charge_capacity_ah,"
-        "remaining_capacity_ah=excluded.remaining_capacity_ah,"
-        "voltage_v=excluded.voltage_v,current_a=excluded.current_a,"
-        "specified_capacity_wh=excluded.specified_capacity_wh,"
-        "soc_source=excluded.soc_source",
-        (key, live.get("soc_percent"), live.get("soc_ems_percent"),
-         live.get("rsoc_real_percent"), live.get("usable_capacity_ah"),
-         live.get("usable_remaining_capacity_ah"),
-         live.get("full_charge_capacity_ah"),
-         live.get("remaining_capacity_ah"), live.get("battery_voltage_v"),
-         live.get("battery_current_a"), live.get("specified_capacity_wh"),
-         live.get("soc_source")))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT INTO actuals(ts, pv_w, house_w, grid_w, battery_w, soc) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(ts) DO UPDATE SET "
+            "pv_w=excluded.pv_w, house_w=excluded.house_w, grid_w=excluded.grid_w, "
+            f"battery_w=excluded.battery_w, {soc_sql}",
+            (key, live.get("pv_w"), live.get("house_load_w"), live.get("grid_w"),
+             live.get("battery_w"), live.get("soc_percent")))
+        con.execute(
+            "INSERT INTO battery_diagnostics("
+            "ts,soc_operational,soc_ems,rsoc_real,usable_capacity_ah,"
+            "usable_remaining_capacity_ah,full_charge_capacity_ah,"
+            "remaining_capacity_ah,voltage_v,current_a,specified_capacity_wh,"
+            "soc_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(ts) DO UPDATE SET "
+            "soc_operational=excluded.soc_operational,soc_ems=excluded.soc_ems,"
+            "rsoc_real=excluded.rsoc_real,"
+            "usable_capacity_ah=excluded.usable_capacity_ah,"
+            "usable_remaining_capacity_ah=excluded.usable_remaining_capacity_ah,"
+            "full_charge_capacity_ah=excluded.full_charge_capacity_ah,"
+            "remaining_capacity_ah=excluded.remaining_capacity_ah,"
+            "voltage_v=excluded.voltage_v,current_a=excluded.current_a,"
+            "specified_capacity_wh=excluded.specified_capacity_wh,"
+            "soc_source=excluded.soc_source",
+            (key, live.get("soc_percent"), live.get("soc_ems_percent"),
+             live.get("rsoc_real_percent"), live.get("usable_capacity_ah"),
+             live.get("usable_remaining_capacity_ah"),
+             live.get("full_charge_capacity_ah"),
+             live.get("remaining_capacity_ah"), live.get("battery_voltage_v"),
+             live.get("battery_current_a"), live.get("specified_capacity_wh"),
+             live.get("soc_source")))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_battery_diagnostics(path: str, limit: int = 96) -> list[dict]:
@@ -1001,10 +1082,12 @@ def read_battery_diagnostics(path: str, limit: int = 96) -> list[dict]:
     ]
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT " + ",".join(columns) + " FROM battery_diagnostics "
-            "ORDER BY ts DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT " + ",".join(columns) + " FROM battery_diagnostics "
+                "ORDER BY ts DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     return [dict(zip(columns, row)) for row in reversed(rows)]
@@ -1018,14 +1101,16 @@ def write_live_sample(path: str, ts, live: dict) -> None:
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO live_samples("
-        "ts,pv_w,house_w,grid_w,battery_w,wallbox_w) VALUES(?,?,?,?,?,?)",
-        (stamp.tz_convert("UTC").isoformat(), live.get("pv_w"),
-         live.get("house_load_w"), live.get("grid_w"),
-         live.get("battery_w"), live.get("wallbox_w")))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO live_samples("
+            "ts,pv_w,house_w,grid_w,battery_w,wallbox_w) VALUES(?,?,?,?,?,?)",
+            (stamp.tz_convert("UTC").isoformat(), live.get("pv_w"),
+             live.get("house_load_w"), live.get("grid_w"),
+             live.get("battery_w"), live.get("wallbox_w")))
+        con.commit()
+    finally:
+        con.close()
 
 
 def settle_actual_slots(path: str, averages: "pd.DataFrame") -> int:
@@ -1065,12 +1150,14 @@ def settle_actual_slots(path: str, averages: "pd.DataFrame") -> int:
     assignments = ", ".join(
         f"{target}=COALESCE(?, {target})" for _src, target in columns)
     con = _con(path)
-    cur = con.executemany(
-        f"UPDATE actuals SET {assignments} WHERE ts=?", rows)
-    con.commit()
-    count = int(cur.rowcount if cur.rowcount is not None else 0)
-    con.close()
-    return count
+    try:
+        cur = con.executemany(
+            f"UPDATE actuals SET {assignments} WHERE ts=?", rows)
+        con.commit()
+        count = int(cur.rowcount if cur.rowcount is not None else 0)
+        return count
+    finally:
+        con.close()
 
 
 def write_pv_strings(path: str, ts, werte: dict) -> int:
@@ -1086,12 +1173,14 @@ def write_pv_strings(path: str, ts, werte: dict) -> int:
     if not zeilen:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO pv_strings(ts, idx, power_w) VALUES(?,?,?) "
-        "ON CONFLICT(ts, idx) DO UPDATE SET power_w=excluded.power_w", zeilen)
-    con.commit()
-    con.close()
-    return len(zeilen)
+    try:
+        con.executemany(
+            "INSERT INTO pv_strings(ts, idx, power_w) VALUES(?,?,?) "
+            "ON CONFLICT(ts, idx) DO UPDATE SET power_w=excluded.power_w", zeilen)
+        con.commit()
+        return len(zeilen)
+    finally:
+        con.close()
 
 
 def read_pv_strings(path: str, start, end, tz: str) -> "pd.DataFrame":
@@ -1099,18 +1188,20 @@ def read_pv_strings(path: str, start, end, tz: str) -> "pd.DataFrame":
     begin = pd.Timestamp(start).tz_convert("UTC").isoformat()
     finish = pd.Timestamp(end).tz_convert("UTC").isoformat()
     con = _con(path)
-    rows = con.execute(
-        "SELECT ts, idx, power_w FROM pv_strings WHERE ts>=? AND ts<? "
-        "ORDER BY ts", (begin, finish)).fetchall()
-    con.close()
-    if not rows:
-        return pd.DataFrame()
-    frame = pd.DataFrame(rows, columns=["ts", "idx", "power_w"])
-    frame["ts"] = pd.to_datetime(frame["ts"], utc=True, format="ISO8601")
-    out = frame.pivot(index="ts", columns="idx", values="power_w")
-    out.index = out.index.tz_convert(tz)
-    out.columns = [f"string_{i}" for i in out.columns]
-    return out.sort_index()
+    try:
+        rows = con.execute(
+            "SELECT ts, idx, power_w FROM pv_strings WHERE ts>=? AND ts<? "
+            "ORDER BY ts", (begin, finish)).fetchall()
+        if not rows:
+            return pd.DataFrame()
+        frame = pd.DataFrame(rows, columns=["ts", "idx", "power_w"])
+        frame["ts"] = pd.to_datetime(frame["ts"], utc=True, format="ISO8601")
+        out = frame.pivot(index="ts", columns="idx", values="power_w")
+        out.index = out.index.tz_convert(tz)
+        out.columns = [f"string_{i}" for i in out.columns]
+        return out.sort_index()
+    finally:
+        con.close()
 
 
 def prune_live_samples(path: str, before) -> int:
@@ -1119,12 +1210,14 @@ def prune_live_samples(path: str, before) -> int:
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
     con = _con(path)
-    cur = con.execute("DELETE FROM live_samples WHERE ts < ?",
-                      (stamp.tz_convert("UTC").isoformat(),))
-    con.commit()
-    count = int(cur.rowcount if cur.rowcount is not None else 0)
-    con.close()
-    return count
+    try:
+        cur = con.execute("DELETE FROM live_samples WHERE ts < ?",
+                          (stamp.tz_convert("UTC").isoformat(),))
+        con.commit()
+        count = int(cur.rowcount if cur.rowcount is not None else 0)
+        return count
+    finally:
+        con.close()
 
 
 def read_live_slot_averages(path: str, start, end, tz: str,
@@ -1140,62 +1233,64 @@ def read_live_slot_averages(path: str, start, end, tz: str,
     finish = pd.Timestamp(end).tz_convert("UTC")
     pad = pd.Timedelta(seconds=max(1.0, float(max_gap_seconds)))
     con = _con(path)
-    rows = con.execute(
-        "SELECT ts,pv_w,house_w,grid_w,battery_w,wallbox_w "
-        "FROM live_samples WHERE ts>=? AND ts<=? ORDER BY ts",
-        ((begin - pad).isoformat(), finish.isoformat())).fetchall()
-    con.close()
-    fields = ("pv_w", "house_w", "grid_w", "battery_w", "wallbox_w")
-    if len(rows) < 2:
-        return pd.DataFrame(columns=fields, dtype="float64")
-    points = [(pd.Timestamp(row[0]).tz_convert("UTC"), row[1:])
-              for row in rows]
-    freq = pd.Timedelta(minutes=int(slot_minutes))
-    energy: dict[tuple[pd.Timestamp, str], float] = {}
-    covered: dict[tuple[pd.Timestamp, str], float] = {}
-    for (t0, values0), (t1, values1) in zip(points, points[1:]):
-        gap = (t1 - t0).total_seconds()
-        if gap <= 0.0 or gap > float(max_gap_seconds):
-            continue
-        left, right = max(t0, begin), min(t1, finish)
-        if left >= right:
-            continue
-        cursor = left
-        while cursor < right:
-            slot = floor_time(cursor, freq)
-            boundary = min(slot + freq, right)
-            a = (cursor - t0).total_seconds() / gap
-            b = (boundary - t0).total_seconds() / gap
-            seconds = (boundary - cursor).total_seconds()
-            for pos, field in enumerate(fields):
-                v0, v1 = values0[pos], values1[pos]
-                if v0 is None or v1 is None:
-                    continue
-                try:
-                    start_v = float(v0) + a * (float(v1) - float(v0))
-                    end_v = float(v0) + b * (float(v1) - float(v0))
-                except (TypeError, ValueError):
-                    continue
-                key = (slot, field)
-                energy[key] = energy.get(key, 0.0) + (
-                    0.5 * (start_v + end_v) * seconds)
-                covered[key] = covered.get(key, 0.0) + seconds
-            cursor = boundary
-    data = {}
-    for field in fields:
-        values = {}
-        for (slot, name), watt_seconds in energy.items():
-            if name != field:
+    try:
+        rows = con.execute(
+            "SELECT ts,pv_w,house_w,grid_w,battery_w,wallbox_w "
+            "FROM live_samples WHERE ts>=? AND ts<=? ORDER BY ts",
+            ((begin - pad).isoformat(), finish.isoformat())).fetchall()
+        fields = ("pv_w", "house_w", "grid_w", "battery_w", "wallbox_w")
+        if len(rows) < 2:
+            return pd.DataFrame(columns=fields, dtype="float64")
+        points = [(pd.Timestamp(row[0]).tz_convert("UTC"), row[1:])
+                  for row in rows]
+        freq = pd.Timedelta(minutes=int(slot_minutes))
+        energy: dict[tuple[pd.Timestamp, str], float] = {}
+        covered: dict[tuple[pd.Timestamp, str], float] = {}
+        for (t0, values0), (t1, values1) in zip(points, points[1:]):
+            gap = (t1 - t0).total_seconds()
+            if gap <= 0.0 or gap > float(max_gap_seconds):
                 continue
-            seconds = covered.get((slot, name), 0.0)
-            if seconds >= float(min_coverage_seconds):
-                values[slot] = watt_seconds / seconds
-        data[field] = pd.Series(values, dtype="float64")
-    frame = pd.DataFrame(data)
-    if frame.empty:
-        return frame
-    frame.index = pd.DatetimeIndex(frame.index).tz_convert(tz)
-    return frame.sort_index()
+            left, right = max(t0, begin), min(t1, finish)
+            if left >= right:
+                continue
+            cursor = left
+            while cursor < right:
+                slot = floor_time(cursor, freq)
+                boundary = min(slot + freq, right)
+                a = (cursor - t0).total_seconds() / gap
+                b = (boundary - t0).total_seconds() / gap
+                seconds = (boundary - cursor).total_seconds()
+                for pos, field in enumerate(fields):
+                    v0, v1 = values0[pos], values1[pos]
+                    if v0 is None or v1 is None:
+                        continue
+                    try:
+                        start_v = float(v0) + a * (float(v1) - float(v0))
+                        end_v = float(v0) + b * (float(v1) - float(v0))
+                    except (TypeError, ValueError):
+                        continue
+                    key = (slot, field)
+                    energy[key] = energy.get(key, 0.0) + (
+                        0.5 * (start_v + end_v) * seconds)
+                    covered[key] = covered.get(key, 0.0) + seconds
+                cursor = boundary
+        data = {}
+        for field in fields:
+            values = {}
+            for (slot, name), watt_seconds in energy.items():
+                if name != field:
+                    continue
+                seconds = covered.get((slot, name), 0.0)
+                if seconds >= float(min_coverage_seconds):
+                    values[slot] = watt_seconds / seconds
+            data[field] = pd.Series(values, dtype="float64")
+        frame = pd.DataFrame(data)
+        if frame.empty:
+            return frame
+        frame.index = pd.DatetimeIndex(frame.index).tz_convert(tz)
+        return frame.sort_index()
+    finally:
+        con.close()
 
 
 def read_base_house_load(path: str, loads: list, start, end, tz: str,
@@ -1313,51 +1408,53 @@ def read_controllable_load_power(path: str, loads: list, start, end, tz: str,
     s_utc = begin.tz_convert("UTC").isoformat()
     e_utc = finish.tz_convert("UTC").isoformat()
     con = _con(path)
-    names = sorted({name for name, _ in lanes})
-    marks = ",".join("?" for _ in names)
-    rows = con.execute(
-        "SELECT name,stage,ts,actual_on,power_w,fresh FROM load_feedback "
-        f"WHERE name IN ({marks}) AND ts>=? AND ts<? ORDER BY ts",
-        (*names, s_utc, e_utc)).fetchall()
-    con.close()
-    by_lane = {key: pd.Series(index=grid, dtype="float64") for key in lanes}
-    for name, stage, ts, actual_on, power_w, fresh in rows:
-        key = (str(name), str(stage))
-        if key not in by_lane or not fresh:
-            continue
-        stamp = floor_time(pd.Timestamp(ts).tz_convert(tz), freq)
-        if stamp not in by_lane[key].index:
-            continue
-        value = power_w if lanes[key]["uses_power"] else None
-        if value is None and actual_on is not None:
-            value = lanes[key]["nominal_w"] if bool(actual_on) else 0.0
-        if value is not None:
-            by_lane[key].loc[stamp] = max(0.0, float(value))
+    try:
+        names = sorted({name for name, _ in lanes})
+        marks = ",".join("?" for _ in names)
+        rows = con.execute(
+            "SELECT name,stage,ts,actual_on,power_w,fresh FROM load_feedback "
+            f"WHERE name IN ({marks}) AND ts>=? AND ts<? ORDER BY ts",
+            (*names, s_utc, e_utc)).fetchall()
+        by_lane = {key: pd.Series(index=grid, dtype="float64") for key in lanes}
+        for name, stage, ts, actual_on, power_w, fresh in rows:
+            key = (str(name), str(stage))
+            if key not in by_lane or not fresh:
+                continue
+            stamp = floor_time(pd.Timestamp(ts).tz_convert(tz), freq)
+            if stamp not in by_lane[key].index:
+                continue
+            value = power_w if lanes[key]["uses_power"] else None
+            if value is None and actual_on is not None:
+                value = lanes[key]["nominal_w"] if bool(actual_on) else 0.0
+            if value is not None:
+                by_lane[key].loc[stamp] = max(0.0, float(value))
 
-    groups = {}
-    for lane, meta in lanes.items():
-        groups.setdefault(meta["source"], []).append(lane)
-    columns, labels = {}, []
-    for source, members in groups.items():
-        member_frame = pd.concat(
-            [by_lane[lane] for lane in members], axis=1)
-        if source[0] == "power":
-            # Identischer gemeinsamer Zähler je Schwellenstufe: einmal den
-            # verfügbaren Gesamtwert nehmen. ``max`` ist robust, falls ein
-            # MQTT-Zyklus nur eine der Stufen rechtzeitig aktualisiert hat.
-            values = member_frame.max(axis=1, skipna=True).where(
-                member_frame.notna().any(axis=1))
-        else:
-            values = member_frame.sum(axis=1, min_count=len(members))
-        label_parts = [lanes[lane]["label"] for lane in members]
-        label = (" + ".join(label_parts)
-                 + (" (gemeinsame Leistung)" if len(members) > 1 else ""))
-        columns[label] = values
-        labels.append(label)
-    frame = pd.DataFrame(columns, index=grid)
-    complete = frame.notna().all(axis=1)
-    total = frame.sum(axis=1, min_count=len(frame.columns))
-    return total.astype("float64"), complete.astype("bool"), labels
+        groups = {}
+        for lane, meta in lanes.items():
+            groups.setdefault(meta["source"], []).append(lane)
+        columns, labels = {}, []
+        for source, members in groups.items():
+            member_frame = pd.concat(
+                [by_lane[lane] for lane in members], axis=1)
+            if source[0] == "power":
+                # Identischer gemeinsamer Zähler je Schwellenstufe: einmal den
+                # verfügbaren Gesamtwert nehmen. ``max`` ist robust, falls ein
+                # MQTT-Zyklus nur eine der Stufen rechtzeitig aktualisiert hat.
+                values = member_frame.max(axis=1, skipna=True).where(
+                    member_frame.notna().any(axis=1))
+            else:
+                values = member_frame.sum(axis=1, min_count=len(members))
+            label_parts = [lanes[lane]["label"] for lane in members]
+            label = (" + ".join(label_parts)
+                     + (" (gemeinsame Leistung)" if len(members) > 1 else ""))
+            columns[label] = values
+            labels.append(label)
+        frame = pd.DataFrame(columns, index=grid)
+        complete = frame.notna().all(axis=1)
+        total = frame.sum(axis=1, min_count=len(frame.columns))
+        return total.astype("float64"), complete.astype("bool"), labels
+    finally:
+        con.close()
 
 
 def write_pv_actual(path: str, mapping: Dict[str, float], *,
@@ -1395,10 +1492,12 @@ def read_actual(path: str, field: str, start, end, tz: str) -> pd.Series:
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            f"SELECT ts, {field} FROM actuals WHERE ts >= ? AND ts < ? "
-            f"AND {field} IS NOT NULL ORDER BY ts", (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                f"SELECT ts, {field} FROM actuals WHERE ts >= ? AND ts < ? "
+                f"AND {field} IS NOT NULL ORDER BY ts", (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1412,12 +1511,14 @@ def write_load_cmd(path: str, ts, name: str, permit: int) -> None:
     Zeitstempel ablegen (Grundlage der Thermomodell-Kalibrierung)."""
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute(
-        "INSERT INTO load_cmd(name, ts, permit) VALUES(?,?,?) "
-        "ON CONFLICT(name, ts) DO UPDATE SET permit=excluded.permit",
-        (str(name), key, int(permit)))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT INTO load_cmd(name, ts, permit) VALUES(?,?,?) "
+            "ON CONFLICT(name, ts) DO UPDATE SET permit=excluded.permit",
+            (str(name), key, int(permit)))
+        con.commit()
+    finally:
+        con.close()
 
 
 def write_load_feedback(path: str, ts, name: str, stage: str,
@@ -1425,23 +1526,27 @@ def write_load_feedback(path: str, ts, name: str, stage: str,
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     on = feedback.get("on")
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO load_feedback VALUES(?,?,?,?,?,?,?)",
-        (str(name), str(stage), key, None if on is None else int(bool(on)),
-         feedback.get("power_w"), int(bool(feedback.get("fresh"))),
-         feedback.get("age_seconds")))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO load_feedback VALUES(?,?,?,?,?,?,?)",
+            (str(name), str(stage), key, None if on is None else int(bool(on)),
+             feedback.get("power_w"), int(bool(feedback.get("fresh"))),
+             feedback.get("age_seconds")))
+        con.commit()
+    finally:
+        con.close()
 
 
 def write_load_stage_cmd(path: str, ts, name: str, stage: str,
                          commanded_on: int) -> None:
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute("INSERT OR REPLACE INTO load_stage_cmd VALUES(?,?,?,?)",
-                (str(name), str(stage), key, int(bool(commanded_on))))
-    con.commit()
-    con.close()
+    try:
+        con.execute("INSERT OR REPLACE INTO load_stage_cmd VALUES(?,?,?,?)",
+                    (str(name), str(stage), key, int(bool(commanded_on))))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_load_stage_run_state(path: str, name: str, stage: str, now,
@@ -1459,11 +1564,13 @@ def read_load_stage_run_state(path: str, name: str, stage: str, now,
     cutoff = floor_time(current, f"{max(1, int(slot_minutes))}min").tz_convert("UTC")
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts,commanded_on FROM load_stage_cmd "
-            "WHERE name=? AND stage=? AND ts<=? ORDER BY ts DESC LIMIT 512",
-            (str(name), str(stage), cutoff.isoformat())).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts,commanded_on FROM load_stage_cmd "
+                "WHERE name=? AND stage=? AND ts<=? ORDER BY ts DESC LIMIT 512",
+                (str(name), str(stage), cutoff.isoformat())).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1493,13 +1600,15 @@ def read_load_actual_on(path: str, name: str, stages: list[str], start, end,
     e = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        marks = ",".join("?" for _ in stages)
-        rows = con.execute(
-            f"SELECT ts, stage, actual_on FROM load_feedback WHERE name=? "
-            f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
-            f"AND actual_on IS NOT NULL ORDER BY ts", (name, *stages, s, e)
-        ).fetchall()
-        con.close()
+        try:
+            marks = ",".join("?" for _ in stages)
+            rows = con.execute(
+                f"SELECT ts, stage, actual_on FROM load_feedback WHERE name=? "
+                f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
+                f"AND actual_on IS NOT NULL ORDER BY ts", (name, *stages, s, e)
+            ).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1521,13 +1630,15 @@ def read_load_stage_on(path: str, name: str, stages: list[str], start, end,
     e = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        marks = ",".join("?" for _ in stages)
-        rows = con.execute(
-            f"SELECT ts,stage,actual_on FROM load_feedback WHERE name=? "
-            f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
-            f"AND actual_on IS NOT NULL ORDER BY ts", (name, *stages, s, e)
-        ).fetchall()
-        con.close()
+        try:
+            marks = ",".join("?" for _ in stages)
+            rows = con.execute(
+                f"SELECT ts,stage,actual_on FROM load_feedback WHERE name=? "
+                f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
+                f"AND actual_on IS NOT NULL ORDER BY ts", (name, *stages, s, e)
+            ).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     out = {}
@@ -1550,13 +1661,15 @@ def read_load_stage_power(path: str, name: str, stages: list[str], start, end,
     e = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        marks = ",".join("?" for _ in stages)
-        rows = con.execute(
-            f"SELECT ts,stage,power_w FROM load_feedback WHERE name=? "
-            f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
-            f"AND power_w IS NOT NULL ORDER BY ts", (name, *stages, s, e)
-        ).fetchall()
-        con.close()
+        try:
+            marks = ",".join("?" for _ in stages)
+            rows = con.execute(
+                f"SELECT ts,stage,power_w FROM load_feedback WHERE name=? "
+                f"AND stage IN ({marks}) AND ts>=? AND ts<=? AND fresh=1 "
+                f"AND power_w IS NOT NULL ORDER BY ts", (name, *stages, s, e)
+            ).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     out = {}
@@ -1573,13 +1686,15 @@ def read_load_stage_power(path: str, name: str, stages: list[str], start, end,
 def read_latest_load_feedback(path: str, tz: str) -> list[dict]:
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT f.name,f.stage,f.ts,f.actual_on,f.power_w,f.fresh,f.age_seconds "
-            "FROM load_feedback f JOIN (SELECT name,stage,MAX(ts) ts "
-            "FROM load_feedback GROUP BY name,stage) x "
-            "ON f.name=x.name AND f.stage=x.stage AND f.ts=x.ts "
-            "ORDER BY f.name,f.stage").fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT f.name,f.stage,f.ts,f.actual_on,f.power_w,f.fresh,f.age_seconds "
+                "FROM load_feedback f JOIN (SELECT name,stage,MAX(ts) ts "
+                "FROM load_feedback GROUP BY name,stage) x "
+                "ON f.name=x.name AND f.stage=x.stage AND f.ts=x.ts "
+                "ORDER BY f.name,f.stage").fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     return [{"name": r[0], "stage": r[1],
@@ -1593,27 +1708,31 @@ def write_thermal_calibration(path: str, name: str, status: dict) -> None:
     if ts.tzinfo is None:
         ts = ts.tz_localize("UTC")
     con = _con(path)
-    con.execute(
-        "INSERT OR REPLACE INTO thermal_calibration VALUES(?,?,?,?,?,?,?,?,?)",
-        (str(name), ts.tz_convert("UTC").isoformat(),
-         str(status.get("status", "unknown")), status.get("n_windows"),
-         status.get("r2"), json.dumps(status.get("old") or {}),
-         json.dumps(status.get("fitted") or {}),
-         json.dumps(status.get("applied") or {}),
-         str(status.get("message", ""))))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR REPLACE INTO thermal_calibration VALUES(?,?,?,?,?,?,?,?,?)",
+            (str(name), ts.tz_convert("UTC").isoformat(),
+             str(status.get("status", "unknown")), status.get("n_windows"),
+             status.get("r2"), json.dumps(status.get("old") or {}),
+             json.dumps(status.get("fitted") or {}),
+             json.dumps(status.get("applied") or {}),
+             str(status.get("message", ""))))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_latest_thermal_calibration(path: str, tz: str) -> list[dict]:
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT c.name,c.ts,c.status,c.n_windows,c.r2,c.old_json,"
-            "c.fitted_json,c.applied_json,c.message FROM thermal_calibration c "
-            "JOIN (SELECT name,MAX(ts) ts FROM thermal_calibration GROUP BY name) x "
-            "ON c.name=x.name AND c.ts=x.ts ORDER BY c.name").fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT c.name,c.ts,c.status,c.n_windows,c.r2,c.old_json,"
+                "c.fitted_json,c.applied_json,c.message FROM thermal_calibration c "
+                "JOIN (SELECT name,MAX(ts) ts FROM thermal_calibration GROUP BY name) x "
+                "ON c.name=x.name AND c.ts=x.ts ORDER BY c.name").fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     return [{"name": r[0], "ts": pd.Timestamp(r[1]).tz_convert(tz).isoformat(),
@@ -1636,45 +1755,52 @@ def write_dashboard_event(path: str, kind: str, message: str, *,
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
     con = _con(path)
-    con.execute(
-        "INSERT INTO dashboard_event(ts,kind,level,message,details_json) "
-        "VALUES(?,?,?,?,?)",
-        (stamp.tz_convert("UTC").isoformat(), str(kind), str(level),
-         str(message), json.dumps(details or {}, ensure_ascii=False, default=str)))
-    # Verlauf nach ZEIT begrenzen, nicht nach Zeilenzahl: bei gemessen 110 bis
-    # 160 Ereignissen pro Tag reichten die frueheren 500 Eintraege nur gut drei
-    # Tage. Am 31.08.2026 war deshalb nicht mehr feststellbar, wann eine
-    # Warnserie begonnen hatte - die aelteste Zeile fiel mit dem ersten Alarm
-    # zusammen, was faelschlich wie ein Beginn aussah. 30 Tage sind rund 4500
-    # Zeilen und damit unkritisch; die Obergrenze faengt nur den pathologischen
-    # Fall (Dauerschleife manueller Neuberechnungen) ab.
-    # Anker ist der JUENGSTE Eintrag, nicht die Wanduhr: sonst loescht ein
-    # Aufruf mit historischem Zeitstempel (Nachtragen, Test) die eigenen Zeilen.
-    neuest = con.execute("SELECT max(ts) FROM dashboard_event").fetchone()[0]
-    if neuest:
-        cutoff = (pd.Timestamp(neuest)
-                  - pd.Timedelta(days=_EVENT_KEEP_DAYS)).isoformat()
-        con.execute("DELETE FROM dashboard_event WHERE ts < ?", (cutoff,))
-    con.execute("DELETE FROM dashboard_event WHERE id NOT IN "
-                "(SELECT id FROM dashboard_event ORDER BY id DESC LIMIT ?)",
-                (_EVENT_ROW_CAP,))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT INTO dashboard_event(ts,kind,level,message,details_json) "
+            "VALUES(?,?,?,?,?)",
+            (stamp.tz_convert("UTC").isoformat(), str(kind), str(level),
+             str(message), json.dumps(details or {}, ensure_ascii=False, default=str)))
+        # Verlauf nach ZEIT begrenzen, nicht nach Zeilenzahl: bei gemessen 110 bis
+        # 160 Ereignissen pro Tag reichten die frueheren 500 Eintraege nur gut drei
+        # Tage. Am 31.08.2026 war deshalb nicht mehr feststellbar, wann eine
+        # Warnserie begonnen hatte - die aelteste Zeile fiel mit dem ersten Alarm
+        # zusammen, was faelschlich wie ein Beginn aussah. 30 Tage sind rund 4500
+        # Zeilen und damit unkritisch; die Obergrenze faengt nur den pathologischen
+        # Fall (Dauerschleife manueller Neuberechnungen) ab.
+        # Anker ist der JUENGSTE Eintrag, nicht die Wanduhr: sonst loescht ein
+        # Aufruf mit historischem Zeitstempel (Nachtragen, Test) die eigenen Zeilen.
+        # ...aber nie hinter der Wanduhr: ein einzelner Eintrag aus der Zukunft
+        # (Uhrensprung) loeschte sonst alle aelteren und jeden weiteren gleich
+        # in der Transaktion, die ihn einfuegte.
+        neuest = con.execute("SELECT max(ts) FROM dashboard_event").fetchone()[0]
+        if neuest:
+            anker = min(pd.Timestamp(neuest), pd.Timestamp.now(tz="UTC"))
+            cutoff = (anker - pd.Timedelta(days=_EVENT_KEEP_DAYS)).isoformat()
+            con.execute("DELETE FROM dashboard_event WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM dashboard_event WHERE id NOT IN "
+                    "(SELECT id FROM dashboard_event ORDER BY id DESC LIMIT ?)",
+                    (_EVENT_ROW_CAP,))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_dashboard_events(path: str, tz: str, limit: int = 50) -> list[dict]:
     """Neueste Dashboard-Ereignisse, absteigend sortiert."""
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT id,ts,kind,level,message,details_json FROM dashboard_event "
-            # Obergrenze grosszuegig: die Anzeige fragt ohnehin nur wenige
-            # Zeilen ab, aber eine Diagnose ("seit wann warnt das?") braucht
-            # den Verlauf. Mit den frueheren 200 reichte jede Abfrage nur rund
-            # 1,5 Tage zurueck - unabhaengig davon, was die Tabelle noch hielt.
-            "ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 5000)),)
-        ).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT id,ts,kind,level,message,details_json FROM dashboard_event "
+                # Obergrenze grosszuegig: die Anzeige fragt ohnehin nur wenige
+                # Zeilen ab, aber eine Diagnose ("seit wann warnt das?") braucht
+                # den Verlauf. Mit den frueheren 200 reichte jede Abfrage nur rund
+                # 1,5 Tage zurueck - unabhaengig davon, was die Tabelle noch hielt.
+                "ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 5000)),)
+            ).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     out = []
@@ -1703,23 +1829,25 @@ def write_debug_snapshot(path: str, snap: dict, keep: int = 1000) -> None:
             json.dumps(snap, ensure_ascii=False, default=str).encode("utf-8"),
             level=6)
         con = _con(path)
-        con.execute(
-            "INSERT INTO debug_snapshot"
-            "(generated, status, infeasible, reason, n_violations, payload) "
-            "VALUES(?,?,?,?,?,?)",
-            (str(snap.get("generated") or pd.Timestamp.now(tz="UTC").isoformat()),
-             str(snap.get("status") or ""),
-             1 if snap.get("infeasible") else 0,
-             (str(snap.get("infeasible_reason")) if snap.get("infeasible_reason")
-              else None),
-             int(len(snap.get("violations") or [])),
-             sqlite3.Binary(payload)))
-        con.execute(
-            "DELETE FROM debug_snapshot WHERE id NOT IN "
-            "(SELECT id FROM debug_snapshot ORDER BY id DESC LIMIT ?)",
-            (max(1, int(keep)),))
-        con.commit()
-        con.close()
+        try:
+            con.execute(
+                "INSERT INTO debug_snapshot"
+                "(generated, status, infeasible, reason, n_violations, payload) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(snap.get("generated") or pd.Timestamp.now(tz="UTC").isoformat()),
+                 str(snap.get("status") or ""),
+                 1 if snap.get("infeasible") else 0,
+                 (str(snap.get("infeasible_reason")) if snap.get("infeasible_reason")
+                  else None),
+                 int(len(snap.get("violations") or [])),
+                 sqlite3.Binary(payload)))
+            con.execute(
+                "DELETE FROM debug_snapshot WHERE id NOT IN "
+                "(SELECT id FROM debug_snapshot ORDER BY id DESC LIMIT ?)",
+                (max(1, int(keep)),))
+            con.commit()
+        finally:
+            con.close()
     except Exception as exc:   # Debug-Persistenz darf den Lauf nie stören
         log.debug("Debug-Schnappschuss nicht speicherbar: %s", exc)
 
@@ -1729,11 +1857,13 @@ def list_debug_snapshots(path: str, tz: str, limit: int = 60) -> list[dict]:
     zuerst - für die Auswahl im Debug-Panel."""
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT generated, status, infeasible, reason, n_violations "
-            "FROM debug_snapshot ORDER BY id DESC LIMIT ?",
-            (max(1, min(int(limit), 1200)),)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT generated, status, infeasible, reason, n_violations "
+                "FROM debug_snapshot ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 1200)),)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     out = []
@@ -1753,15 +1883,17 @@ def read_debug_snapshot(path: str, generated: Optional[str] = None):
     ``generated`` den neuesten. None, wenn keiner vorhanden."""
     try:
         con = _con(path)
-        if generated:
-            row = con.execute(
-                "SELECT payload FROM debug_snapshot WHERE generated = ? "
-                "ORDER BY id DESC LIMIT 1", (str(generated),)).fetchone()
-        else:
-            row = con.execute(
-                "SELECT payload FROM debug_snapshot ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-        con.close()
+        try:
+            if generated:
+                row = con.execute(
+                    "SELECT payload FROM debug_snapshot WHERE generated = ? "
+                    "ORDER BY id DESC LIMIT 1", (str(generated),)).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT payload FROM debug_snapshot ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     if not row:
@@ -1780,10 +1912,12 @@ def read_load_cmd(path: str, name: str, start, end, tz: str) -> pd.Series:
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, permit FROM load_cmd WHERE name = ? AND ts >= ? AND ts <= ? "
-            "ORDER BY ts", (str(name), s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, permit FROM load_cmd WHERE name = ? AND ts >= ? AND ts <= ? "
+                "ORDER BY ts", (str(name), s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1799,12 +1933,14 @@ def write_load_temp(path: str, ts, name: str, temp_c: float) -> None:
         return
     key = pd.Timestamp(ts).tz_convert("UTC").isoformat()
     con = _con(path)
-    con.execute(
-        "INSERT INTO load_temp(name, ts, temp_c) VALUES(?,?,?) "
-        "ON CONFLICT(name, ts) DO UPDATE SET temp_c=excluded.temp_c",
-        (str(name), key, float(temp_c)))
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT INTO load_temp(name, ts, temp_c) VALUES(?,?,?) "
+            "ON CONFLICT(name, ts) DO UPDATE SET temp_c=excluded.temp_c",
+            (str(name), key, float(temp_c)))
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_load_temp(path: str, name: str, start, end, tz: str) -> pd.Series:
@@ -1813,10 +1949,12 @@ def read_load_temp(path: str, name: str, start, end, tz: str) -> pd.Series:
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, temp_c FROM load_temp WHERE name = ? AND ts >= ? AND ts < ? "
-            "ORDER BY ts", (str(name), s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, temp_c FROM load_temp WHERE name = ? AND ts >= ? AND ts < ? "
+                "ORDER BY ts", (str(name), s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1830,13 +1968,15 @@ def write_temperature(path: str, mapping: Dict[str, float]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO temperature(ts, temp_c) VALUES(?, ?) "
-        "ON CONFLICT(ts) DO UPDATE SET temp_c=excluded.temp_c",
-        [(k, float(v)) for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO temperature(ts, temp_c) VALUES(?, ?) "
+            "ON CONFLICT(ts) DO UPDATE SET temp_c=excluded.temp_c",
+            [(k, float(v)) for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def read_temperature(path: str, start, end, tz: str, freq: str) -> pd.Series:
@@ -1847,10 +1987,12 @@ def read_temperature(path: str, start, end, tz: str, freq: str) -> pd.Series:
     e_utc = (pd.Timestamp(end) + pd.Timedelta(hours=2)).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, temp_c FROM temperature WHERE ts >= ? AND ts < ? ORDER BY ts",
-            (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, temp_c FROM temperature WHERE ts >= ? AND ts < ? ORDER BY ts",
+                (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1880,13 +2022,15 @@ def write_radiation(path: str, mapping: Dict[str, float]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO radiation(ts, w_m2) VALUES(?, ?) "
-        "ON CONFLICT(ts) DO UPDATE SET w_m2=excluded.w_m2",
-        [(k, float(v)) for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO radiation(ts, w_m2) VALUES(?, ?) "
+            "ON CONFLICT(ts) DO UPDATE SET w_m2=excluded.w_m2",
+            [(k, float(v)) for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def write_grid_weather(path: str, mapping: Dict[str, tuple]) -> int:
@@ -1894,16 +2038,18 @@ def write_grid_weather(path: str, mapping: Dict[str, tuple]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO grid_weather(ts, wind_index, solar_index, temp_index) "
-        "VALUES(?,?,?,?) ON CONFLICT(ts) DO UPDATE SET "
-        "wind_index=excluded.wind_index, solar_index=excluded.solar_index, "
-        "temp_index=excluded.temp_index",
-        [(k, float(v[0]), float(v[1]), float(v[2]))
-         for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO grid_weather(ts, wind_index, solar_index, temp_index) "
+            "VALUES(?,?,?,?) ON CONFLICT(ts) DO UPDATE SET "
+            "wind_index=excluded.wind_index, solar_index=excluded.solar_index, "
+            "temp_index=excluded.temp_index",
+            [(k, float(v[0]), float(v[1]), float(v[2]))
+             for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def read_grid_weather(path: str, start, end, tz: str,
@@ -1916,10 +2062,12 @@ def read_grid_weather(path: str, start, end, tz: str,
     cols = ["wind_index", "solar_index", "temp_index"]
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, wind_index, solar_index, temp_index FROM grid_weather "
-            "WHERE ts >= ? AND ts < ? ORDER BY ts", (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, wind_index, solar_index, temp_index FROM grid_weather "
+                "WHERE ts >= ? AND ts < ? ORDER BY ts", (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -1956,10 +2104,12 @@ def read_radiation(path: str, start, end, tz: str, freq: str) -> pd.Series:
     e_utc = (pd.Timestamp(end) + pd.Timedelta(hours=2)).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, w_m2 FROM radiation WHERE ts >= ? AND ts < ? ORDER BY ts",
-            (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, w_m2 FROM radiation WHERE ts >= ? AND ts < ? ORDER BY ts",
+                (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -2006,21 +2156,25 @@ def write_spot(path: str, mapping: Dict[str, float]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO spot_price(ts, ct) VALUES(?, ?) "
-        "ON CONFLICT(ts) DO UPDATE SET ct=excluded.ct",
-        [(k, float(v)) for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO spot_price(ts, ct) VALUES(?, ?) "
+            "ON CONFLICT(ts) DO UPDATE SET ct=excluded.ct",
+            [(k, float(v)) for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def last_spot_timestamp(path: str) -> Optional[pd.Timestamp]:
     """Jüngster gespeicherter Spot-Slot (tz-aware UTC), oder None."""
     try:
         con = _con(path)
-        row = con.execute("SELECT max(ts) FROM spot_price").fetchone()
-        con.close()
+        try:
+            row = con.execute("SELECT max(ts) FROM spot_price").fetchone()
+        finally:
+            con.close()
     except Exception:
         return None
     if not row or not row[0]:
@@ -2038,10 +2192,12 @@ def read_spot(path: str, start, end, tz: str, slot_minutes: int = 15) -> pd.Seri
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, ct FROM spot_price WHERE ts >= ? AND ts < ? ORDER BY ts",
-            (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, ct FROM spot_price WHERE ts >= ? AND ts < ? ORDER BY ts",
+                (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -2065,7 +2221,9 @@ def read_spot(path: str, start, end, tz: str, slot_minutes: int = 15) -> pd.Seri
     # (alte stündliche Quelle), bleibt das Halten über die Stunde wie bisher;
     # liegt er im Slot-Raster (native Auflösung), wird NICHT verlängert.
     allidx = src.index.union(grid)
-    held = src.reindex(allidx).ffill(limit=spl - 1)
+    held = src.reindex(allidx)
+    if spl > 1:                           # ffill(limit=0) wirft (60-min-Slots)
+        held = held.ffill(limit=spl - 1)
     if len(src.index) >= 2:
         last_gap = src.index[-1] - src.index[-2]
     else:
@@ -2080,14 +2238,16 @@ def write_pv_forecast(path: str, source: str, mapping: Dict[str, tuple]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO pv_forecast(source, ts, pv_w, pv10_w, pv90_w) "
-        "VALUES(?,?,?,?,?) ON CONFLICT(source, ts) DO UPDATE SET "
-        "pv_w=excluded.pv_w, pv10_w=excluded.pv10_w, pv90_w=excluded.pv90_w",
-        [(source, k, v[0], v[1], v[2]) for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO pv_forecast(source, ts, pv_w, pv10_w, pv90_w) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(source, ts) DO UPDATE SET "
+            "pv_w=excluded.pv_w, pv10_w=excluded.pv10_w, pv90_w=excluded.pv90_w",
+            [(source, k, v[0], v[1], v[2]) for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def write_pv_forecast_archive(path: str, source: str, issue_time,
@@ -2117,13 +2277,15 @@ def write_pv_forecast_archive(path: str, source: str, issue_time,
     if not rows:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT OR IGNORE INTO pv_forecast_archive"
-        "(source, issue_ts, target_ts, pv_w, pv10_w, pv90_w) "
-        "VALUES(?,?,?,?,?,?)", rows)
-    con.commit()
-    con.close()
-    return len(rows)
+    try:
+        con.executemany(
+            "INSERT OR IGNORE INTO pv_forecast_archive"
+            "(source, issue_ts, target_ts, pv_w, pv10_w, pv90_w) "
+            "VALUES(?,?,?,?,?,?)", rows)
+        con.commit()
+        return len(rows)
+    finally:
+        con.close()
 
 
 def write_weather_forecast_archive(path: str, issue_time,
@@ -2151,12 +2313,14 @@ def write_weather_forecast_archive(path: str, issue_time,
     if not rows:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT OR IGNORE INTO weather_forecast_archive"
-        "(issue_ts, target_ts, temp_c, radiation_w_m2) VALUES(?,?,?,?)", rows)
-    con.commit()
-    con.close()
-    return len(rows)
+    try:
+        con.executemany(
+            "INSERT OR IGNORE INTO weather_forecast_archive"
+            "(issue_ts, target_ts, temp_c, radiation_w_m2) VALUES(?,?,?,?)", rows)
+        con.commit()
+        return len(rows)
+    finally:
+        con.close()
 
 
 # Marken einer Quelle, die weiter auseinander liegen als das hier (und als der
@@ -2344,18 +2508,20 @@ def read_weather_forecast_asof(path: str, issue_time, start, end, tz: str,
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "WITH latest AS ("
-            " SELECT target_ts, max(issue_ts) issue_ts"
-            " FROM weather_forecast_archive"
-            " WHERE issue_ts <= ? AND target_ts >= ? AND target_ts < ?"
-            " GROUP BY target_ts)"
-            f" SELECT a.target_ts, a.{col}"
-            " FROM weather_forecast_archive a JOIN latest l"
-            " ON a.target_ts=l.target_ts AND a.issue_ts=l.issue_ts"
-            f" WHERE a.{col} IS NOT NULL ORDER BY a.target_ts",
-            (issue_iso, s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "WITH latest AS ("
+                " SELECT target_ts, max(issue_ts) issue_ts"
+                " FROM weather_forecast_archive"
+                " WHERE issue_ts <= ? AND target_ts >= ? AND target_ts < ?"
+                " GROUP BY target_ts)"
+                f" SELECT a.target_ts, a.{col}"
+                " FROM weather_forecast_archive a JOIN latest l"
+                " ON a.target_ts=l.target_ts AND a.issue_ts=l.issue_ts"
+                f" WHERE a.{col} IS NOT NULL ORDER BY a.target_ts",
+                (issue_iso, s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -2421,12 +2587,14 @@ def write_optimizer_forecast_archive(
         "estimated": estimated_payload,
     }, separators=(",", ":"), allow_nan=False).encode("utf-8"), level=6)
     con = _con(path)
-    con.execute(
-        "INSERT OR IGNORE INTO optimizer_forecast_snapshots(issue_ts, payload) "
-        "VALUES(?, ?)", (issue_iso, sqlite3.Binary(payload)))
-    con.commit()
-    con.close()
-    return count
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO optimizer_forecast_snapshots(issue_ts, payload) "
+            "VALUES(?, ?)", (issue_iso, sqlite3.Binary(payload)))
+        con.commit()
+        return count
+    finally:
+        con.close()
 
 
 def read_optimizer_forecast_asof(path: str, issue_time, start, end, tz: str):
@@ -2443,11 +2611,13 @@ def read_optimizer_forecast_asof(path: str, issue_time, start, end, tz: str):
     origin_iso = origin.tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        row = con.execute(
-            "SELECT issue_ts, payload FROM optimizer_forecast_snapshots "
-            "WHERE issue_ts <= ? ORDER BY issue_ts DESC LIMIT 1",
-            (origin_iso,)).fetchone()
-        con.close()
+        try:
+            row = con.execute(
+                "SELECT issue_ts, payload FROM optimizer_forecast_snapshots "
+                "WHERE issue_ts <= ? ORDER BY issue_ts DESC LIMIT 1",
+                (origin_iso,)).fetchone()
+        finally:
+            con.close()
     except Exception:
         row = None
     if not row:
@@ -2478,28 +2648,30 @@ def read_optimizer_forecast_snapshots(path: str, start, end, tz: str,
     begin = pd.Timestamp(start).tz_convert("UTC")
     finish = pd.Timestamp(end).tz_convert("UTC")
     con = _con(path)
-    rows = con.execute(
-        "SELECT issue_ts,payload FROM optimizer_forecast_snapshots "
-        "WHERE issue_ts>=? AND issue_ts<? ORDER BY issue_ts",
-        (begin.isoformat(), finish.isoformat())).fetchall()
-    con.close()
-    stride = max(1, int(stride_hours))
-    selected = {}
-    for issue_text, blob in rows:
-        issue = pd.Timestamp(issue_text).tz_convert("UTC")
-        selected[floor_time(issue, f"{stride}h")] = (issue, blob)
-    out = []
-    for issue, blob in selected.values():
-        try:
-            payload = json.loads(zlib.decompress(blob).decode("utf-8"))
-            idx = pd.to_datetime(payload["timestamps"], utc=True,
-                                 format="ISO8601").tz_convert(tz)
-            frame = pd.DataFrame(payload["series"], index=idx,
-                                 dtype="float64").sort_index()
-        except Exception:
-            continue
-        out.append((issue.tz_convert(tz), frame))
-    return out
+    try:
+        rows = con.execute(
+            "SELECT issue_ts,payload FROM optimizer_forecast_snapshots "
+            "WHERE issue_ts>=? AND issue_ts<? ORDER BY issue_ts",
+            (begin.isoformat(), finish.isoformat())).fetchall()
+        stride = max(1, int(stride_hours))
+        selected = {}
+        for issue_text, blob in rows:
+            issue = pd.Timestamp(issue_text).tz_convert("UTC")
+            selected[floor_time(issue, f"{stride}h")] = (issue, blob)
+        out = []
+        for issue, blob in selected.values():
+            try:
+                payload = json.loads(zlib.decompress(blob).decode("utf-8"))
+                idx = pd.to_datetime(payload["timestamps"], utc=True,
+                                     format="ISO8601").tz_convert(tz)
+                frame = pd.DataFrame(payload["series"], index=idx,
+                                     dtype="float64").sort_index()
+            except Exception:
+                continue
+            out.append((issue.tz_convert(tz), frame))
+        return out
+    finally:
+        con.close()
 
 
 def read_intraday_hour_ratios(path: str, signal: str, now, days: float,
@@ -2525,13 +2697,15 @@ def read_intraday_hour_ratios(path: str, signal: str, now, days: float,
     start = (ende - pd.Timedelta(days=float(days))).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT target_ts, actual_w, predicted_w FROM intraday_window "
-            "WHERE signal = ? AND target_ts >= ? AND target_ts < ? "
-            "AND eligible = 1 AND actual_w IS NOT NULL "
-            "AND predicted_w IS NOT NULL AND predicted_w > 0",
-            (str(signal), start, ende.tz_convert("UTC").isoformat())).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT target_ts, actual_w, predicted_w FROM intraday_window "
+                "WHERE signal = ? AND target_ts >= ? AND target_ts < ? "
+                "AND eligible = 1 AND actual_w IS NOT NULL "
+                "AND predicted_w IS NOT NULL AND predicted_w > 0",
+                (str(signal), start, ende.tz_convert("UTC").isoformat())).fetchall()
+        finally:
+            con.close()
     except Exception:
         return {}
     if not rows:
@@ -2561,31 +2735,33 @@ def write_intraday_diagnostic(path: str, issue_time, signal: str,
         start = start.tz_localize("UTC")
     observations = details.get("observations")
     con = _con(path)
-    con.execute(
-        "INSERT OR IGNORE INTO intraday_correction("
-        "issue_ts, signal, window_start_ts, raw_ratio, clipped_ratio,"
-        "applied_ratio, actual_mean_w, predicted_mean_w, samples, used_samples)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (issue_iso, str(signal), start.tz_convert("UTC").isoformat(),
-         details.get("raw_ratio"), details.get("clipped_ratio"), applied_ratio,
-         details.get("actual_mean_w"), details.get("predicted_mean_w"),
-         details.get("samples", 0), details.get("used_samples", 0)))
-    if observations is not None and not observations.empty:
-        rows = []
-        for ts, row in observations.iterrows():
-            target = pd.Timestamp(ts)
-            if target.tzinfo is None:
-                target = target.tz_localize("UTC")
-            rows.append((issue_iso, str(signal),
-                         target.tz_convert("UTC").isoformat(),
-                         float(row["a"]), float(row["p"]),
-                         int(row.get("eligible", 1))))
-        con.executemany(
-            "INSERT OR IGNORE INTO intraday_window("
-            "issue_ts, signal, target_ts, actual_w, predicted_w, eligible)"
-            " VALUES(?,?,?,?,?,?)", rows)
-    con.commit()
-    con.close()
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO intraday_correction("
+            "issue_ts, signal, window_start_ts, raw_ratio, clipped_ratio,"
+            "applied_ratio, actual_mean_w, predicted_mean_w, samples, used_samples)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (issue_iso, str(signal), start.tz_convert("UTC").isoformat(),
+             details.get("raw_ratio"), details.get("clipped_ratio"), applied_ratio,
+             details.get("actual_mean_w"), details.get("predicted_mean_w"),
+             details.get("samples", 0), details.get("used_samples", 0)))
+        if observations is not None and not observations.empty:
+            rows = []
+            for ts, row in observations.iterrows():
+                target = pd.Timestamp(ts)
+                if target.tzinfo is None:
+                    target = target.tz_localize("UTC")
+                rows.append((issue_iso, str(signal),
+                             target.tz_convert("UTC").isoformat(),
+                             float(row["a"]), float(row["p"]),
+                             int(row.get("eligible", 1))))
+            con.executemany(
+                "INSERT OR IGNORE INTO intraday_window("
+                "issue_ts, signal, target_ts, actual_w, predicted_w, eligible)"
+                " VALUES(?,?,?,?,?,?)", rows)
+        con.commit()
+    finally:
+        con.close()
 
 
 def read_pv_forecast(path: str, start, end, tz: str, slot_minutes: int,
@@ -2663,20 +2839,24 @@ def read_pv_forecast(path: str, start, end, tz: str, slot_minutes: int,
 
 def log_solcast_call(path: str, api_key: str, resource: str, ts_iso: str) -> None:
     con = _con(path)
-    con.execute("INSERT INTO solcast_log(api_key, resource, ts) VALUES(?,?,?)",
-                (api_key, resource, ts_iso))
-    con.commit()
-    con.close()
+    try:
+        con.execute("INSERT INTO solcast_log(api_key, resource, ts) VALUES(?,?,?)",
+                    (solcast_key_id(api_key), resource, ts_iso))
+        con.commit()
+    finally:
+        con.close()
 
 
 def solcast_calls_since(path: str, api_key: str, since_iso: str) -> int:
     """Zahl der Abrufe dieses Keys seit `since_iso` (UTC-ISO) – für das Tagesbudget."""
     try:
         con = _con(path)
-        n = con.execute("SELECT count(*) FROM solcast_log WHERE api_key=? AND ts>=?",
-                        (api_key, since_iso)).fetchone()[0]
-        con.close()
-        return int(n)
+        try:
+            n = con.execute("SELECT count(*) FROM solcast_log WHERE api_key=? AND ts>=?",
+                            (solcast_key_id(api_key), since_iso)).fetchone()[0]
+            return int(n)
+        finally:
+            con.close()
     except Exception:
         return 0
 
@@ -2685,9 +2865,11 @@ def last_solcast_fetch(path: str, api_key: str, resource: str) -> Optional[pd.Ti
     """Zeitpunkt des letzten Abrufs dieser Quelle (tz-aware UTC), oder None."""
     try:
         con = _con(path)
-        row = con.execute("SELECT max(ts) FROM solcast_log WHERE api_key=? AND resource=?",
-                          (api_key, resource)).fetchone()
-        con.close()
+        try:
+            row = con.execute("SELECT max(ts) FROM solcast_log WHERE api_key=? AND resource=?",
+                              (solcast_key_id(api_key), resource)).fetchone()
+        finally:
+            con.close()
     except Exception:
         return None
     if not row or not row[0]:
@@ -2711,21 +2893,25 @@ def write_house_load(path: str, mapping: Dict[str, float]) -> int:
     if not mapping:
         return 0
     con = _con(path)
-    con.executemany(
-        "INSERT INTO house_load(ts, w) VALUES(?, ?) "
-        "ON CONFLICT(ts) DO UPDATE SET w=excluded.w",
-        [(k, float(v)) for k, v in mapping.items()])
-    con.commit()
-    con.close()
-    return len(mapping)
+    try:
+        con.executemany(
+            "INSERT INTO house_load(ts, w) VALUES(?, ?) "
+            "ON CONFLICT(ts) DO UPDATE SET w=excluded.w",
+            [(k, float(v)) for k, v in mapping.items()])
+        con.commit()
+        return len(mapping)
+    finally:
+        con.close()
 
 
 def last_timestamp(path: str) -> Optional[pd.Timestamp]:
     """Jüngster gespeicherter Slot (tz-aware UTC), oder None."""
     try:
         con = _con(path)
-        row = con.execute("SELECT max(ts) FROM house_load").fetchone()
-        con.close()
+        try:
+            row = con.execute("SELECT max(ts) FROM house_load").fetchone()
+        finally:
+            con.close()
     except Exception:
         return None
     if not row or not row[0]:
@@ -2739,10 +2925,12 @@ def read_house_load(path: str, start, end, tz: str) -> pd.Series:
     e_utc = pd.Timestamp(end).tz_convert("UTC").isoformat()
     try:
         con = _con(path)
-        rows = con.execute(
-            "SELECT ts, w FROM house_load WHERE ts >= ? AND ts < ? ORDER BY ts",
-            (s_utc, e_utc)).fetchall()
-        con.close()
+        try:
+            rows = con.execute(
+                "SELECT ts, w FROM house_load WHERE ts >= ? AND ts < ? ORDER BY ts",
+                (s_utc, e_utc)).fetchall()
+        finally:
+            con.close()
     except Exception:
         rows = []
     if not rows:
@@ -2754,8 +2942,10 @@ def read_house_load(path: str, start, end, tz: str) -> pd.Series:
 def count(path: str) -> int:
     try:
         con = _con(path)
-        n = con.execute("SELECT count(*) FROM house_load").fetchone()[0]
-        con.close()
-        return int(n)
+        try:
+            n = con.execute("SELECT count(*) FROM house_load").fetchone()[0]
+            return int(n)
+        finally:
+            con.close()
     except Exception:
         return 0

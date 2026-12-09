@@ -596,3 +596,113 @@ def test_temperature_age_limit_is_configurable():
     pub._on_message(None, None, Msg(topic, "29.0"))
     pub.load_temps.empfangen[topic] -= 11 * 60
     assert pub._lane_command(lane, planned_on=False) == 0
+
+
+# ---- Haertung der MQTT-Eingaenge (Pruefung vom 09.12.2026) -------------- #
+def _pub_with_feedback():
+    cfg = make_config()
+    cfg.controllable_loads = [ControllableLoad(
+        name="Pool", type="thermal", enabled=True, volume_l=7000,
+        feedback_required=True, feedback_max_age_minutes=20,
+        stages=[LoadStage("WP", 650, 4000, feedback_topic="pool/wp/on",
+                          power_topic="pool/wp/power",
+                          feedback_on_threshold_w=50)])]
+    return cfg, HomeyMqttPublisher(cfg)
+
+
+def test_recalc_requests_over_mqtt_are_rate_limited():
+    """Jede ems/cmd/*-Nachricht startete sofort einen vollen Zyklus (Solver,
+    RSCP-Schreibzugriffe, Archivzeilen). Das Dashboard hat dafuer ein Limit,
+    MQTT hatte keins - eine Nachricht je Zyklusdauer hielt den Pi im
+    Dauerrechnen."""
+    import ems.homey_mqtt as hm
+    cfg, pub = _pub()
+    try:
+        sofort = 0
+        for _ in range(20):
+            pub._on_message(None, None, Msg("ems/cmd/recalc", "x"))
+            if pub.recalc_event.is_set():
+                sofort += 1
+                pub.recalc_event.clear()
+        assert sofort == hm.MQTT_RECALC_BURST
+        # Der Rest geht nicht verloren: EINE Neuberechnung ist vorgemerkt.
+        assert pub._recalc_timer is not None
+    finally:
+        pub.close()
+    assert pub._recalc_timer is None
+
+
+def test_deferred_recalc_fires_once_the_limit_allows(monkeypatch):
+    import time
+    import ems.homey_mqtt as hm
+    monkeypatch.setattr(hm, "MQTT_RECALC_REFILL_S", 0.05)
+    cfg, pub = _pub()
+    try:
+        for _ in range(hm.MQTT_RECALC_BURST + 3):
+            pub._on_message(None, None, Msg("ems/cmd/car_boost", "1"))
+            pub.recalc_event.clear()
+        assert pub.car_boost is True              # der Wert gilt sofort
+        assert pub.recalc_event.wait(2.0)         # die Neuberechnung folgt
+        time.sleep(0.05)
+        assert pub._recalc_timer is None
+    finally:
+        pub.close()
+
+
+def test_unknown_load_slug_is_ignored():
+    """ems/cmd/load/<beliebig> wurde ungeprueft gespeichert: load_overrides
+    wuchs unbegrenzt, und jede Nachricht startete eine Neuberechnung."""
+    cfg, pub = _pub_with_pool()
+    for i in range(50):
+        pub._on_message(None, None, Msg(f"ems/cmd/load/gibtsnicht{i}", "on"))
+    assert pub.load_overrides == {}
+    assert not pub.recalc_event.is_set()
+    pub._on_message(None, None, Msg("ems/cmd/load/pool", "off"))
+    assert pub.load_overrides == {"pool": False}
+
+
+def test_non_finite_power_feedback_is_rejected():
+    """"Infinity" ergab power_w=inf und damit eine frische "laeuft"-Meldung;
+    der Slot-0-Anker setzte die Hauslast daraufhin auf 0 W. "NaN" ergab eine
+    frische "aus"-Meldung. JS-Bruecken senden "NaN" tatsaechlich."""
+    cfg, pub = _pub_with_feedback()
+    pub._on_message(None, None, Msg("pool/wp/power", "612.5"))
+    assert pub.load_feedback["Pool/WP"]["power_w"] == 612.5
+    vorher = dict(pub.load_feedback["Pool/WP"])
+    for wert in ("Infinity", "-inf", "NaN", "1e400", "5000000"):
+        pub._on_message(None, None, Msg("pool/wp/power", wert))
+        assert pub.load_feedback["Pool/WP"] == vorher, wert
+
+
+def test_non_finite_state_feedback_is_rejected():
+    cfg, pub = _pub_with_feedback()
+    pub._on_message(None, None, Msg("pool/wp/on", "nan"))
+    assert pub.load_feedback.get("Pool/WP", {}).get("on") is None
+    pub._on_message(None, None, Msg("pool/wp/on", "1"))
+    assert pub.load_feedback["Pool/WP"]["on"] is True
+
+
+def test_concurrent_publishers_open_only_one_connection():
+    """Hauptthread, RSCP-Watchdog, Zyklus-Watchdog und HTTP-Threads rufen
+    alle publish_alert. Ohne Sperre verbanden zwei von ihnen gleichzeitig neu:
+    ein zweiter paho-Client blieb uebrig und empfing weiter Kommandos."""
+    import threading
+    import time
+    cfg, pub = _pub()
+    verbindungen = []
+
+    class Client:
+        def is_connected(self):
+            return True
+
+    def langsam():
+        time.sleep(0.1)
+        verbindungen.append(1)
+        return Client()
+    pub._connect = langsam
+    faeden = [threading.Thread(target=pub._ensure_connected) for _ in range(4)]
+    for f in faeden:
+        f.start()
+    for f in faeden:
+        f.join()
+    assert len(verbindungen) == 1

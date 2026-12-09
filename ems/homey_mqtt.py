@@ -78,6 +78,27 @@ def _slug(name: str) -> str:
 
 _RESET_WORDS = ("", "-", "auto", "default", "reset")
 
+# Neuberechnungen per MQTT: so viele sofort, danach je eine pro Nachfuellzeit.
+# Jede startet einen vollen Zyklus (Solver, RSCP-Schreibzugriffe, Archiv);
+# ohne Grenze hielt ein Client am Broker den Rechner im Dauerrechnen. Die
+# Werte der Kommandos gelten trotzdem sofort - nur der Zyklus wird gebuendelt.
+MQTT_RECALC_BURST = 4
+MQTT_RECALC_REFILL_S = 60.0
+# Leistungsrueckmeldungen einer einzelnen Last jenseits davon sind Messfehler.
+FEEDBACK_MAX_W = 1_000_000.0
+
+
+def _feedback_number(payload: str) -> float:
+    """Zahl einer Last-Rueckmeldung; ValueError bei NaN/Infinity/Unsinn.
+
+    float() nimmt "nan", "infinity" und "1e400" an. Als Leistung ergab das
+    eine frische "laeuft"- bzw. "aus"-Meldung, auf die der Slot-0-Anker und
+    die Rueckmeldungs-Ueberwachung bauten."""
+    value = float(payload.replace(",", "."))
+    if not math.isfinite(value) or abs(value) > FEEDBACK_MAX_W:
+        raise ValueError(payload)
+    return value
+
 # Ist-Temperaturen thermischer Lasten: nur was physikalisch sein kann. "nan"
 # und "inf" liest float() klaglos - und ``nan < max_c`` ist False, womit eine
 # Heiz-Freigabe gegen den Plan dauerhaft stehenblieb.
@@ -174,6 +195,13 @@ class HomeyMqttPublisher:
         self._connected_at = None
         # Von Homey per ems/cmd/# steuerbar:
         self.recalc_event = threading.Event()
+        # Verbindungsaufbau: publish_alert kommt aus mehreren Threads.
+        self._conn_lock = threading.RLock()
+        self._recalc_lock = threading.Lock()
+        self._recalc_tokens = float(MQTT_RECALC_BURST)
+        self._recalc_stamp = _time.monotonic()
+        self._recalc_timer: Optional[threading.Timer] = None
+        self._unknown_slugs: set = set()
         self.car_boost = False
         self.departure_override: Optional[dtime] = None
         self.departure_disabled = False   # Urlaubsmodus: keine Abfahrten
@@ -473,32 +501,48 @@ class HomeyMqttPublisher:
                 self.load_temps[msg.topic] = t
             return
         if msg.topic in self._feedback_topics:
+            lanes = self._feedback_topics[msg.topic]
             try:
-                now = pd.Timestamp.now(tz="UTC")
-                numeric = (float(payload.replace(",", "."))
-                           if any(kind == "power" for _, kind, _
-                                  in self._feedback_topics[msg.topic]) else None)
-                for label, kind, threshold in self._feedback_topics[msg.topic]:
-                    item = self.load_feedback.setdefault(label, {
-                        "on": None, "power_w": None, "threshold_w": threshold})
-                    item["threshold_w"] = threshold
-                    if kind == "power":
-                        item["power_w"] = numeric
-                        item["power_updated"] = now
+                # ERST alles pruefen, dann schreiben: ein verworfener Wert
+                # laesst den alten stehen (der altert dann aus).
+                numeric = (_feedback_number(payload)
+                           if any(kind == "power" for _, kind, _ in lanes)
+                           else None)
+                state = None
+                if any(kind != "power" for _, kind, _ in lanes):
+                    if payload in ("1", "true", "on", "an", "ein", "running"):
+                        state = True
+                    elif payload in ("0", "false", "off", "aus", "stopped"):
+                        state = False
                     else:
-                        if payload in ("1", "true", "on", "an", "ein", "running"):
-                            item["on"] = True
-                        elif payload in ("0", "false", "off", "aus", "stopped"):
-                            item["on"] = False
-                        else:
-                            item["on"] = float(payload.replace(",", ".")) > 0.5
-                        item["state_updated"] = now
-                    item["updated"] = now
+                        state = _feedback_number(payload) > 0.5
             except (TypeError, ValueError):
                 log.warning("Ungültige Last-Rückmeldung %s=%r.", msg.topic, payload)
+                return
+            now = pd.Timestamp.now(tz="UTC")
+            for label, kind, threshold in lanes:
+                item = self.load_feedback.setdefault(label, {
+                    "on": None, "power_w": None, "threshold_w": threshold})
+                item["threshold_w"] = threshold
+                if kind == "power":
+                    item["power_w"] = numeric
+                    item["power_updated"] = now
+                else:
+                    item["on"] = state
+                    item["state_updated"] = now
+                item["updated"] = now
             return
         if "/cmd/load/" in msg.topic:         # steuerbare Last an/aus (enable/disable)
             slug = msg.topic.split("/cmd/load/", 1)[1].strip("/").lower()
+            if slug not in self._load_defaults:
+                # Nur konfigurierte Lasten: sonst wuchs load_overrides mit
+                # jedem erfundenen Namen, und jede Nachricht rechnete neu.
+                if slug not in self._unknown_slugs and len(self._unknown_slugs) < 20:
+                    self._unknown_slugs.add(slug)
+                    log.warning("MQTT: unbekannte Last '%s' ignoriert "
+                                "(bekannt: %s).", slug[:60],
+                                ", ".join(sorted(self._load_defaults)) or "keine")
+                return
             if payload in _RESET_WORDS:
                 self.load_overrides.pop(slug, None)
                 log.info("MQTT: Last '%s' -> Konfigurationswert.", slug)
@@ -506,15 +550,15 @@ class HomeyMqttPublisher:
                 on = payload in ("1", "true", "on", "an", "ein", "enable", "enabled")
                 self.load_overrides[slug] = on
                 log.info("MQTT: Last '%s' %s.", slug, "aktiviert" if on else "deaktiviert")
-            self.recalc_event.set()
+            self._request_recalc()
             return
         if msg.topic.endswith("/cmd/recalc"):
             log.info("MQTT-Kommando: sofortige Neuberechnung angefordert.")
-            self.recalc_event.set()
+            self._request_recalc()
         elif msg.topic.endswith("/cmd/car_boost"):
             self.car_boost = payload in ("1", "true", "on", "an")
             log.info("MQTT-Kommando: car_boost = %s.", self.car_boost)
-            self.recalc_event.set()   # Sollwerte sofort neu publizieren
+            self._request_recalc()   # Sollwerte sofort neu publizieren
         elif msg.topic.endswith("/cmd/car_departure_time"):
             if payload in _OFF_WORDS:
                 self.departure_disabled = True
@@ -537,7 +581,7 @@ class HomeyMqttPublisher:
                 self.departure_override = dep
                 self.departure_disabled = False
                 log.info("MQTT-Kommando: Abfahrtzeit = %s.", dep.strftime("%H:%M"))
-            self.recalc_event.set()
+            self._request_recalc()
         elif msg.topic.endswith("/cmd/car_target_soc"):
             if payload in _RESET_WORDS:
                 self.target_soc_override = None
@@ -554,7 +598,7 @@ class HomeyMqttPublisher:
                     return
                 self.target_soc_override = v
                 log.info("MQTT-Kommando: Ziel-SoC = %.0f %%.", v)
-            self.recalc_event.set()
+            self._request_recalc()
         elif msg.topic.endswith("/cmd/min_soc"):
             self._set_batt_soc_override("min", payload)
         elif msg.topic.endswith("/cmd/max_soc"):
@@ -576,7 +620,7 @@ class HomeyMqttPublisher:
                 return
             setattr(self, attr, v)
             log.info("MQTT-Kommando: Haus-Akku %s_soc = %.0f %%.", which, v)
-        self.recalc_event.set()
+        self._request_recalc()
 
     def apply_battery_overrides(self, hb) -> None:
         """Überträgt die per MQTT gesetzten Haus-Akku-SoC-Grenzen (oder die
@@ -622,6 +666,47 @@ class HomeyMqttPublisher:
             else:
                 ld.enabled = self._load_defaults.get(slug, ld.enabled)
 
+    def _recalc_refill(self) -> float:
+        """Guthaben fortschreiben (unter _recalc_lock) und zurueckgeben."""
+        now = _time.monotonic()
+        self._recalc_tokens = min(
+            float(MQTT_RECALC_BURST),
+            self._recalc_tokens
+            + (now - self._recalc_stamp) / max(1e-6, MQTT_RECALC_REFILL_S))
+        self._recalc_stamp = now
+        return self._recalc_tokens
+
+    def _request_recalc(self) -> None:
+        """Neuberechnung auf ein MQTT-Kommando hin - gedrosselt.
+
+        Die ersten MQTT_RECALC_BURST Anforderungen wirken sofort (mehrere
+        Einstellungen kurz nacheinander bleiben fluessig). Danach wird EINE
+        Neuberechnung vorgemerkt und ausgeloest, sobald wieder Guthaben da
+        ist; weitere Anforderungen bis dahin gehen in ihr auf."""
+        with self._recalc_lock:
+            tokens = self._recalc_refill()
+            if tokens >= 1.0:
+                self._recalc_tokens = tokens - 1.0
+                self.recalc_event.set()
+                return
+            if self._recalc_timer is not None:
+                return
+            wait = (1.0 - tokens) * MQTT_RECALC_REFILL_S
+            log.warning("MQTT: zu viele Neuberechnungen angefordert - die "
+                        "nächste startet in %.0f s (höchstens %d sofort, "
+                        "danach eine je %.0f s).", wait, MQTT_RECALC_BURST,
+                        MQTT_RECALC_REFILL_S)
+            timer = threading.Timer(wait, self._recalc_deferred)
+            timer.daemon = True
+            self._recalc_timer = timer
+            timer.start()
+
+    def _recalc_deferred(self) -> None:
+        with self._recalc_lock:
+            self._recalc_timer = None
+            self._recalc_tokens = max(0.0, self._recalc_refill() - 1.0)
+        self.recalc_event.set()
+
     def wait_for_recalc(self, timeout: float) -> bool:
         """Wartet bis zu `timeout` Sekunden; True, wenn währenddessen per
         MQTT-Kommando eine sofortige Neuberechnung angefordert wurde."""
@@ -650,21 +735,27 @@ class HomeyMqttPublisher:
             log.warning("MQTT-Alarm fehlgeschlagen (%s).", exc)
 
     def _ensure_connected(self) -> None:
-        """Persistente Verbindung: nur (neu) verbinden, wenn nötig."""
-        if self._client is not None:
-            try:
-                if self._client.is_connected():
-                    return
-            except Exception as exc:  # pragma: no cover
-                log.debug("MQTT: Verbindungszustand nicht abfragbar: %s", exc)
-            try:
-                self._client.loop_stop()
-                self._client.disconnect()
-            except Exception as exc:  # pragma: no cover
-                log.debug("MQTT: Aufraeumen der alten Verbindung fehlgeschlagen: %s", exc)
-            self._client = None
-            log.warning("MQTT-Verbindung verloren – verbinde neu.")
-        self._client = self._connect()
+        """Persistente Verbindung: nur (neu) verbinden, wenn nötig.
+
+        Unter einer Sperre: Hauptthread, RSCP-Watchdog, Zyklus-Watchdog und
+        HTTP-Threads senden alle Alarme. Zwei gleichzeitige Neuverbindungen
+        liessen einen zweiten paho-Client zurueck, der weiter Kommandos
+        empfing."""
+        with self._conn_lock:
+            if self._client is not None:
+                try:
+                    if self._client.is_connected():
+                        return
+                except Exception as exc:  # pragma: no cover
+                    log.debug("MQTT: Verbindungszustand nicht abfragbar: %s", exc)
+                try:
+                    self._client.loop_stop()
+                    self._client.disconnect()
+                except Exception as exc:  # pragma: no cover
+                    log.debug("MQTT: Aufraeumen der alten Verbindung fehlgeschlagen: %s", exc)
+                self._client = None
+                log.warning("MQTT-Verbindung verloren – verbinde neu.")
+            self._client = self._connect()
 
     def start(self) -> None:
         """Empfangsverbindung früh starten, bevor der erste EMS-Lauf rechnet.
@@ -690,6 +781,10 @@ class HomeyMqttPublisher:
         # Vor dem Senden abschalten: sonst kaeme das eigene "offline" ueber das
         # Status-Abo zurueck und die Selbstheilung setzte wieder "online".
         meldet, self._meldet_status = self._meldet_status, False
+        with self._recalc_lock:
+            if self._recalc_timer is not None:
+                self._recalc_timer.cancel()
+                self._recalc_timer = None
         if self._client is None:
             return
         if meldet:
@@ -706,7 +801,12 @@ class HomeyMqttPublisher:
             self._client = None
 
     def _pub(self, topic: str, payload, retain: bool) -> None:
-        info = self._client.publish(topic, payload, qos=self.cfg.qos, retain=retain)
+        # Lokale Referenz: ein anderer Thread kann die Verbindung gerade neu
+        # aufbauen und self._client kurz auf None setzen.
+        client = self._client
+        if client is None:
+            raise RuntimeError("MQTT nicht verbunden")
+        info = client.publish(topic, payload, qos=self.cfg.qos, retain=retain)
         # Auf Zustellbestätigung warten: ohne Retain gibt es keine zweite Chance
         # über den Broker-Speicher, daher darf disconnect() den Versand nicht
         # abschneiden.

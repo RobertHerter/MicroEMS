@@ -52,6 +52,9 @@ WATCHDOG_RESEND_S = 5.0   # < 10 s E3DC-Watchdog
 # z. B. ein Netzladen unbegrenzt weiterzusenden.
 BEFEHL_GUELTIG_ZYKLEN = 2.0
 BEFEHL_KARENZ_S = 120.0
+# Scheitert die Freigabe nach einem Befehlsablauf, wird sie in diesem Abstand
+# wiederholt - Limits und PV-Grenze haben am E3DC keinen eigenen Watchdog.
+ABLAUF_WIEDERHOLUNG_S = 60.0
 # Nach einem Moduswechsel braucht der E3DC, bis der Akku folgt. Am 09.11.2026
 # stand er nach dem Netzladebefehl (165 W bzw. 155 W, SoC 0 %) noch rund 60 s
 # bei -12 W und schwankte danach bis etwa 170 s zwischen -324 und +228 W, bevor
@@ -115,12 +118,18 @@ class E3DCLink:
         # Verfallszeit (monotone Zeit) des letzten Optimierer-Befehls; None =
         # kein befristeter Befehl aktiv (auto ohne Limits oder Handbetrieb).
         self._befehl_bis: Optional[float] = None
+        # Ein Befehlsablauf ist gemeldet, die Freigabe aber noch nicht
+        # gelungen: Wiederholungen laufen dann ohne weiteren Alarm.
+        self._ablauf_offen = False
         # (monotone Zeit, Akku-W) der letzten Live-Lesungen - für die
         # gemittelte Wirkungsprüfung des Watchdogs.
         self._akkufluss: deque = deque(maxlen=64)
         # Persistente Lade-/Entlade-Begrenzung aktiv? (EMS_POWER_LIMITS_USED).
         # Anders als Mode 3/4 hat sie KEINEN E3DC-Watchdog -> beim Beenden/Absturz
         # ausdrücklich freigeben, sonst bleibt der Akku unbegrenzt gedrosselt.
+        # Bedeutet "am Geraet MOEGLICHERWEISE aktiv": das Flag steigt schon vor
+        # dem Senden und faellt erst nach einer gelungenen Freigabe - "Max
+        # retries reached" kommt auch bei Befehlen, die laengst wirken.
         self._limits_active = False
         # Auto-Rücksetz-Timer für manuelles Laden/Entladen (Dashboard).
         self._manual_timer: Optional[threading.Timer] = None
@@ -165,16 +174,20 @@ class E3DCLink:
         if self._manual_timer is not None:
             self._manual_timer.cancel()
             self._manual_timer = None
+        # Reihenfolge wie in set_control_enabled: ERST dem Watchdog den Modus
+        # nehmen, dann stoppen, dann auto senden. Sonst kann ein Durchlauf, der
+        # den Modus schon gelesen hat, ihn nach dem Auto-Befehl erneut senden.
+        prior_mode = self._wd_mode
+        self._wd_mode, self._wd_value = 0, 0
         self._wd_stop.set()
         if self._wd_thread is not None:
             self._wd_thread.join(timeout=2)
             self._wd_thread = None
         try:
-            if self._e3dc is not None and self._wd_mode != 0:
+            if self._e3dc is not None and prior_mode != 0:
                 self._set_power(0, 0)
         except Exception as exc:  # pragma: no cover
             log.warning("RSCP: Akkumodus beim Beenden nicht zurueckgesetzt (%s) - der E3DC faellt nach ~10 s selbst auf auto.", exc)
-        self._wd_mode = 0
         # Persistente Lade-/Entlade-Limits ausdrücklich freigeben – sie haben
         # keinen E3DC-Watchdog und blieben sonst nach dem Beenden unbegrenzt aktiv
         # (EMS_POWER_LIMITS_USED = false). Bewusst NUR an _limits_active gekoppelt,
@@ -612,8 +625,16 @@ class E3DCLink:
                 self.cfg.house_battery.max_discharge_w, "disabled", force=True)
             self.rc.control_enabled = False
             if verification.get("ok") is not True:
+                # Frueher blieb es bei "close() gibt sie beim Beenden frei" -
+                # also womoeglich Wochen spaeter. Der Watchdog-Thread versucht
+                # die Freigabe jetzt weiter (siehe _pruefe_ablauf).
+                self._limits_active = True
+                self._ablauf_offen = True
+                self._befehl_bis = time.monotonic() + ABLAUF_WIEDERHOLUNG_S
+                self._ensure_watchdog()
                 log.warning("RSCP: Steuerung deaktiviert, aber Limit-Freigabe "
-                            "NICHT bestätigt – close() gibt sie beim Beenden frei.")
+                            "NICHT bestätigt – wird alle %.0f s erneut versucht.",
+                            ABLAUF_WIEDERHOLUNG_S)
         confirmed = verification.get("ok") is True
         message = ("E3/DC-Steuerung deaktiviert; Limits bestätigt freigegeben."
                    if confirmed else
@@ -644,6 +665,11 @@ class E3DCLink:
         (deshalb Freigabe in close()). Rückgabe von pye3dc: 0=ok, 1=Wert
         angepasst (nicht-optimal), -1=Fehler."""
         previous_active = self._limits_active
+        if enable:
+            # VOR dem Senden: wirft der Aufruf, kann das Limit trotzdem am
+            # Geraet stehen. Befehlsablauf und close() geben es nur frei, wenn
+            # dieses Flag gesetzt ist.
+            self._limits_active = True
         with self._lock:
             e = self._connect()
             rc = e.set_power_limits(
@@ -652,11 +678,58 @@ class E3DCLink:
                 max_discharge=(int(max_discharge) if enable else None),
                 keepAlive=True)
         rc = 0 if rc is None else int(rc)
-        self._limits_active = (bool(enable) if rc != -1 else previous_active)
+        if not enable:
+            # Nur eine BESTAETIGTE Freigabe loescht das Flag.
+            self._limits_active = (False if rc != -1 else previous_active)
         if enable and rc == -1:
             log.warning("RSCP: Lade-/Entlade-Limit vom E3DC NICHT übernommen "
                         "(EMS_POWER_LIMITS_USED) – Begrenzung greift evtl. nicht.")
         return rc
+
+    def release_stale_limits(self) -> dict:
+        """Beim Dienststart: Limits freigeben, die ein Vorgaenger hinterliess.
+
+        Nach SIGKILL, Stromausfall oder einem Watchdog-Abbruch von systemd
+        stehen die SmartPower-Limits des alten Prozesses noch am E3DC. Der neue
+        Prozess beginnt mit ``_limits_active = False`` - Befehlsablauf und
+        ``close()`` sehen sie also nicht, und kommt kein Zyklus bis zur
+        Steuerung (Plan unzulaessig, Zyklus scheitert), bleiben sie stehen.
+
+        Nur mit eingeschalteter Steuerung: sonst gehoert das Geraet nicht dem
+        EMS. Rueckgabe ``found``: True/False, None = nicht geprueft."""
+        if not self.rc.control_enabled:
+            return {"found": None, "released": False}
+        with self._manual_lock:
+            if not self.rc.control_enabled or self._manual_active:
+                return {"found": None, "released": False}
+            try:
+                actual = self.read_control_limits()
+            except Exception as exc:
+                log.warning("RSCP: Limits beim Start nicht lesbar (%s) - ein "
+                            "Rest des Vorgaengers bliebe unbemerkt.",
+                            rscp_ursache(exc))
+                return {"found": None, "released": False}
+            if not actual["power_limits_used"]:
+                return {"found": False, "released": False}
+            self._limits_active = True
+            released = False
+            try:
+                released = self._set_limits(False) != -1
+            except Exception as exc:
+                log.warning("RSCP: Limits des Vorgaengers nicht freigegeben "
+                            "(%s).", rscp_ursache(exc))
+            if released:
+                log.warning(
+                    "RSCP: beim Start aktive SmartPower-Limits vorgefunden "
+                    "(Laden≤%s W, Entladen≤%s W) und freigegeben - Rest eines "
+                    "nicht sauber beendeten Laufs.",
+                    actual.get("max_charge_w"), actual.get("max_discharge_w"))
+            else:
+                # Der Watchdog-Thread versucht es weiter (siehe _pruefe_ablauf).
+                self._ablauf_offen = True
+                self._befehl_bis = time.monotonic() + ABLAUF_WIEDERHOLUNG_S
+                self._ensure_watchdog()
+            return {"found": True, "released": released, "actual": actual}
 
     def read_control_limits(self) -> dict:
         """Die aktuell am E3DC wirksamen SmartPower-Limits zurücklesen."""
@@ -723,7 +796,21 @@ class E3DCLink:
 
     def apply_pv_curtailment(self, row) -> dict:
         """Plan-Abregelung real setzen, zurücklesen und außerhalb des Slots lösen."""
+        # Unter derselben Sperre wie set_control_enabled: sonst setzt ein
+        # Zyklus, der den Schalter vor dem Abschalten las, die Grenze danach
+        # noch - und niemand hebt sie mehr auf.
+        with self._manual_lock:
+            return self._apply_pv_curtailment(row)
+
+    def _apply_pv_curtailment(self, row) -> dict:
         requested_w = max(0.0, float(row.get("pv_curtail_w", 0.0)))
+        if (requested_w > 5.0 and self.rc.curtailment_control_enabled
+                and not self.rc.control_enabled):
+            # Eine NEUE Grenze nur mit eingeschalteter Steuerung; das Aufheben
+            # einer bestehenden (requested_w = 0) bleibt immer moeglich.
+            return self._control_status(
+                None, "disabled", "pv_curtailment",
+                "E3DC-Steuerung ist deaktiviert.")
         if not self.rc.curtailment_control_enabled:
             if requested_w > 5.0 and not self._curtailment_inverter_handled(row):
                 return self._control_status(
@@ -768,6 +855,8 @@ class E3DCLink:
             tolerance = max(
                 0.0, float(self.rc.curtailment_verify_tolerance_percent))
             if abs(after["percent"] - target) > tolerance:
+                # Zustand unklar: beim naechsten Mal wieder aufheben.
+                self._curtailment_active = True
                 return self._control_status(
                     False, "curtailment_mismatch", "pv_curtailment",
                     f"PV-Grenze Soll {target:.1f} %, Ist {after['percent']:.1f} %.",
@@ -778,7 +867,13 @@ class E3DCLink:
                 f"E3DC bestätigt PV-Grenze {after['percent']:.1f} %.",
                 expected={"percent": round(target, 2)}, actual=after)
         except Exception as exc:
-            self._curtailment_active = False
+            # NICHT auf False: hierher kommt nur, wer eine Grenze setzen oder
+            # aufheben wollte. Ob sie am Geraet steht, ist jetzt unbekannt
+            # ("Max retries" auch bei angekommenen Befehlen, gescheiterte
+            # Kontroll-Lesung). Mit False gaeben der naechste Zyklus, der
+            # Befehlsablauf und close() sie nie wieder frei - die PV bliebe
+            # still gedrosselt.
+            self._curtailment_active = True
             return self._control_status(
                 False, "curtailment_write_failed", "pv_curtailment",
                 f"E3DC-PV-Abregelung fehlgeschlagen: {exc}",
@@ -928,7 +1023,7 @@ class E3DCLink:
             if mode in (1, 2, 3, 4):
                 self._watchdog_senden(mode, value, time.monotonic() - seit)
 
-    def _abregelung_loesen(self, anlass: str) -> None:
+    def _abregelung_loesen(self, anlass: str) -> bool:
         """Eine aktive PV-Abregelung auf den Normalwert zuruecksetzen."""
         try:
             # Direkt wie in close(): unabhaengig davon, ob die Abregel-
@@ -936,9 +1031,11 @@ class E3DCLink:
             self._set_derate_percent(self._normal_derate_percent())
             self._curtailment_active = False
             log.info("RSCP: PV-Abregelung bei %s aufgehoben.", anlass)
+            return True
         except Exception as exc:
             log.warning("RSCP: PV-Abregelung bei %s nicht gelöst (%s).",
                         anlass, rscp_ursache(exc))
+            return False
 
     def _befehl_gueltigkeit_s(self) -> float:
         intervall = float(getattr(self.cfg.general, "run_interval_minutes", 15)
@@ -949,6 +1046,18 @@ class E3DCLink:
         """Den soeben gesetzten Optimierer-Befehl befristen."""
         jetzt = time.monotonic() if jetzt is None else jetzt
         self._befehl_bis = jetzt + self._befehl_gueltigkeit_s()
+        self._ablauf_offen = False
+
+    def _frist_sichern(self) -> None:
+        """Nach einem GESCHEITERTEN Befehl: steht am Geraet moeglicherweise
+        etwas Dauerhaftes und laeuft keine Frist, eine setzen. Eine laufende
+        Frist bleibt - sie zaehlt ab dem letzten gelungenen Befehl."""
+        if self._befehl_bis is not None:
+            return
+        if (self._wd_mode != 0 or self._limits_active
+                or self._curtailment_active):
+            self._befristen()
+            self._ensure_watchdog()
 
     def _pruefe_ablauf(self, jetzt: Optional[float] = None,
                        jetzt_wall: Optional[float] = None) -> Optional[str]:
@@ -990,21 +1099,48 @@ class E3DCLink:
                 # Ohne Watchdog-Sendung faellt das E3DC nach 10 s selbst auf auto.
                 log.warning("RSCP: auto nach Befehlsablauf nicht gesendet (%s).",
                             rscp_ursache(exc))
-            try:
-                if limits:
-                    self._set_limits(False)
-            except Exception as exc:
-                log.warning("RSCP: Limits nach Befehlsablauf nicht freigegeben "
-                            "(%s).", rscp_ursache(exc))
-            if abregelung:
-                self._abregelung_loesen("Befehlsablauf")
-            text = ("E3DC-Steuerbefehl abgelaufen: seit %.0f min kein neuer "
-                    "Sollwert vom Optimierer - Speicher zurück auf Automatik."
-                    % (self._befehl_gueltigkeit_s() / 60.0))
-            log.warning("RSCP: %s", text)
+            # Limits und PV-Grenze haben am E3DC KEINEN Watchdog. Scheitert
+            # ihre Freigabe, wird sie wiederholt - frueher war die Frist dann
+            # schon geloescht, und die Meldung behauptete trotzdem "zurueck
+            # auf Automatik".
+            offen = []
+            if limits:
+                try:
+                    if self._set_limits(False) == -1:
+                        raise RuntimeError("vom E3DC abgelehnt")
+                except Exception as exc:
+                    offen.append("Lade-/Entlade-Limits")
+                    log.warning("RSCP: Limits nach Befehlsablauf nicht "
+                                "freigegeben (%s).", rscp_ursache(exc))
+            if abregelung and not self._abregelung_loesen("Befehlsablauf"):
+                offen.append("PV-Abregelung")
+            wiederholung = bool(getattr(self, "_ablauf_offen", False))
+            self._ablauf_offen = bool(offen)
+            if offen:
+                self._befehl_bis = jetzt + ABLAUF_WIEDERHOLUNG_S
+            if wiederholung and offen:
+                return "command"            # schon gemeldet, weiter versuchen
+            if wiederholung:
+                stufe = "info"
+                text = ("E3DC: Limits und PV-Grenze nach dem Befehlsablauf "
+                        "jetzt freigegeben - Speicher zurück auf Automatik.")
+            elif offen:
+                stufe = "error"
+                text = ("E3DC-Steuerbefehl abgelaufen: seit %.0f min kein "
+                        "neuer Sollwert vom Optimierer - %s nicht freigegeben, "
+                        "neuer Versuch alle %.0f s."
+                        % (self._befehl_gueltigkeit_s() / 60.0,
+                           " und ".join(offen), ABLAUF_WIEDERHOLUNG_S))
+            else:
+                stufe = "warning"
+                text = ("E3DC-Steuerbefehl abgelaufen: seit %.0f min kein "
+                        "neuer Sollwert vom Optimierer - Speicher zurück auf "
+                        "Automatik."
+                        % (self._befehl_gueltigkeit_s() / 60.0))
+            (log.info if stufe == "info" else log.warning)("RSCP: %s", text)
         if self._alarm_callback:
             try:
-                self._alarm_callback("warning", text)
+                self._alarm_callback(stufe, text)
             except Exception as exc:  # pragma: no cover
                 log.debug("Alarm zum Befehlsablauf nicht gesendet (%s).", exc)
         return "command"
@@ -1145,6 +1281,12 @@ class E3DCLink:
             return self._control_status(
                 None, "disabled", "off", "E3DC-Steuerung ist deaktiviert.")
         with self._manual_lock:
+            if not self.rc.control_enabled:
+                # Noch einmal UNTER der Sperre: set_control_enabled(False)
+                # haelt sie 0,3-3 s. Ein Zyklus, der den Schalter davor las,
+                # sendete sonst danach noch Mode 4 - bei "Steuerung aus".
+                return self._control_status(
+                    None, "disabled", "off", "E3DC-Steuerung ist deaktiviert.")
             if self._manual_active:
                 log.debug("RSCP: Optimierer-Sollwert ausgesetzt – Handbetrieb aktiv.")
                 return self._control_status(
@@ -1230,6 +1372,7 @@ class E3DCLink:
                         self._ensure_watchdog()
                     else:
                         self._befehl_bis = None
+                        self._ablauf_offen = False
                     log.debug("RSCP: auto, Limit aktiv=%s "
                               "(Laden≤%.0f, Entladen≤%.0f).", limited, cl, dl)
                     schritt = "Rücklesen"
@@ -1249,6 +1392,10 @@ class E3DCLink:
                 # gilt aber nur, wenn der Watchdog den NEUEN Befehl traegt -
                 # scheitert schon die Freigabe, beweist ein laufender Fluss nichts.
                 ursache = rscp_ursache(exc)
+                # Ein gescheiterter Befehl kann trotzdem am Geraet stehen.
+                # Ohne Frist gaebe ihn niemand frei, solange die folgenden
+                # Zyklen nicht bis hierher kommen.
+                self._frist_sichern()
                 if bewaffnet is not None and self._mode_effective(*bewaffnet):
                     log.warning(
                         "RSCP: %s fehlgeschlagen (%s); der Watchdog trägt den "

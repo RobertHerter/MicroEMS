@@ -987,8 +987,11 @@ def _load_accuracy(config, start, now) -> dict:
     a_vals, p_vals = [], []
     day = pd.Timestamp(start).tz_convert(tz).normalize()
     end = pd.Timestamp(now).tz_convert(tz)
+    # Kalendertage, nicht 24 h: nach einer Zeitumstellung im Fenster laegen
+    # alle folgenden Tagesgrenzen sonst auf 23:00 bzw. 01:00 (wie drift.py).
+    ein_tag = pd.DateOffset(days=1)
     while day < end:
-        nxt = min(day + pd.Timedelta(days=1), end)
+        nxt = min(day + ein_tag, end)
         try:
             _issue, frame = read_optimizer_forecast_asof(db, day, day, nxt, tz)
         except Exception:
@@ -1007,7 +1010,7 @@ def _load_accuracy(config, start, now) -> dict:
                 if np.isfinite(a) and np.isfinite(p):
                     a_vals.append(a)
                     p_vals.append(p)
-        day = day + pd.Timedelta(days=1)
+        day = day + ein_tag
     return _metrics(a_vals, p_vals)
 
 

@@ -196,6 +196,59 @@ class _RateLimiter:
             return True
 
 
+# Anmeldung: so viele Fehlversuche je Adresse im Zeitfenster, danach 429.
+AUTH_MAX_FAILURES = 10
+AUTH_WINDOW_S = 300.0
+
+
+class _AuthThrottle:
+    """Bremst Passwort-Raten: je Client-Adresse hoechstens ``max_failures``
+    Fehlversuche in ``window_s`` Sekunden. Waehrend der Sperre wird gar nicht
+    mehr geprueft - auch das richtige Passwort kaeme nicht durch, sonst liefe
+    das Raten einfach weiter. Die Zeit wird injiziert (testbar ohne Uhr); die
+    Zahl der gemerkten Adressen ist begrenzt."""
+
+    def __init__(self, max_failures: int = AUTH_MAX_FAILURES,
+                 window_s: float = AUTH_WINDOW_S, max_clients: int = 1000):
+        self.max_failures = int(max_failures)
+        self.window_s = float(window_s)
+        self.max_clients = int(max_clients)
+        self._failures: dict = {}
+        self._lock = threading.Lock()
+
+    def _recent(self, client: str, now: float):
+        events = self._failures.get(client)
+        if events is None:
+            return None
+        while events and events[0] <= now - self.window_s:
+            events.popleft()
+        if not events:
+            del self._failures[client]
+            return None
+        return events
+
+    def blocked(self, client: str, now: float) -> bool:
+        with self._lock:
+            events = self._recent(client, now)
+            return events is not None and len(events) >= self.max_failures
+
+    def failed(self, client: str, now: float) -> bool:
+        """Fehlversuch merken. True, wenn die Adresse damit gesperrt ist."""
+        with self._lock:
+            events = self._recent(client, now)
+            if events is None:
+                while len(self._failures) >= self.max_clients:
+                    # aelteste Adresse zuerst (dict behaelt die Einfuegefolge)
+                    del self._failures[next(iter(self._failures))]
+                events = self._failures[client] = deque()
+            events.append(now)
+            return len(events) >= self.max_failures
+
+    def succeeded(self, client: str) -> None:
+        with self._lock:
+            self._failures.pop(client, None)
+
+
 def _resolve_post_route(path: str, config):
     """Reine POST-Routing-/Gating-Entscheidung (ohne Body/IO): was der Handler
     ausführt. Deskriptor:
@@ -495,6 +548,7 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             config_path=config_path, schedule_runner=schedule_runner,
             find_load=_find_load, load_params=LOAD_PARAMS)
 
+    auth_throttle = _AuthThrottle()
     allowed_hosts = tuple(getattr(config.dashboard, "allowed_hosts", None) or ())
     rejected_hosts: set = set()
 
@@ -565,13 +619,26 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             if not (u and p):
                 return True
             expected = "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()
+            client = str(self.client_address[0])
+            if auth_throttle.blocked(client, _time.monotonic()):
+                self.close_connection = True
+                self._error(429, "Zu viele fehlgeschlagene Anmeldungen – "
+                                 "bitte in einigen Minuten erneut versuchen")
+                return False
+            supplied = self.headers.get("Authorization") or ""
             # compare_digest statt ==: der Stringvergleich bricht beim ersten
             # abweichenden Byte ab und verraet damit ueber die Antwortzeit, wie
             # weit ein Rateversuch gekommen ist. Im LAN theoretisch, aber der
             # zeitkonstante Vergleich kostet nichts.
-            if hmac.compare_digest(
-                    self.headers.get("Authorization") or "", expected):
+            if hmac.compare_digest(supplied, expected):
+                auth_throttle.succeeded(client)
                 return True
+            # Nur Versuche MIT Zugangsdaten zaehlen: der Browser fragt zuerst
+            # ohne an und zeigt erst nach dem 401 den Anmeldedialog.
+            if supplied and auth_throttle.failed(client, _time.monotonic()):
+                log.warning("Dashboard: %d fehlgeschlagene Anmeldungen von %s "
+                            "- Adresse fuer %.0f min gesperrt.",
+                            AUTH_MAX_FAILURES, client, AUTH_WINDOW_S / 60.0)
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Basic realm="EMS"')
             self.send_header("Content-Length", "0")
@@ -929,6 +996,10 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             # holt; das lokale plotly.min.js darf der Browser cachen.
             if not self.path.endswith(".js"):
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            # Nicht in fremde Seiten einbettbar: sonst liessen sich Klicks auf
+            # die Steuerknoepfe unterschieben (Clickjacking).
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("X-Content-Type-Options", "nosniff")
             super().end_headers()
 
         def log_message(self, *a):  # ruhig bleiben
@@ -943,5 +1014,19 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log.info("Dashboard-Server läuft: http://%s:%d/ (Datei: %s)",
              config.dashboard.host, config.dashboard.port, fname)
+    if not (config.dashboard.username and config.dashboard.password):
+        offen = [name for name, an in (
+            ("Steuerung (Akku, Lasten, Optimierungsmodus)",
+             getattr(config.dashboard, "controls_enabled", False)),
+            ("Daten-Einspeisung (Ingest)",
+             getattr(config.dashboard, "ingest_enabled", False))) if an]
+        if offen:
+            # Der Konfigurationseditor verlangt ein Passwort, die Steuerung
+            # nicht - das soll wenigstens im Protokoll stehen.
+            log.warning(
+                "Dashboard: %s ohne Anmeldung erreichbar - jedes Gerät im "
+                "Netz kann sie bedienen. dashboard.username/password setzen "
+                "oder dashboard.controls_enabled abschalten.",
+                " und ".join(offen))
     # Rueckgabe fuer Tests (shutdown/server_close); der Dienst braucht sie nicht.
     return srv

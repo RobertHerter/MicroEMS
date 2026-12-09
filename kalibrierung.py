@@ -30,6 +30,8 @@ Steuerung, ermöglicht aber die Änderungshistorie im Dashboard.
 from __future__ import annotations
 
 import argparse
+import os
+import tempfile
 from datetime import timedelta
 from typing import Optional
 
@@ -42,6 +44,7 @@ from ems.quality import BOUNDS, bias_w, enough
 from ems.forecast import LoadForecaster
 from ems.influx import InfluxRepository
 from ems import pv_eval
+from ems.time_utils import ceil_time, floor_time
 
 
 def _metrics(actual: np.ndarray, pred: np.ndarray) -> dict:
@@ -589,9 +592,11 @@ def validate_forecast_series(cfg, hist: pd.Series, temp, pv, now,
     horizon = pd.Timedelta(hours=horizon_hours)
     # Letzter Origin muss den VOLLEN frei wählbaren Horizont vor `now` haben.
     # horizon_hours//24 schnitt zuvor z.B. einen 36-h-Fold auf 24 h Ist ab.
-    end = (pd.Timestamp(now).tz_convert(tz) - horizon).floor(freq)
-    first = (hist.index.min().tz_convert(tz)
-             + pd.Timedelta(days=min_train_days)).ceil(freq)
+    # floor_time/ceil_time: .floor()/.ceil() werfen auf lokaler Zeit in der
+    # doppelten Stunde der Herbst-Umstellung - der ganze Wochenlauf brach ab.
+    end = floor_time(pd.Timestamp(now).tz_convert(tz) - horizon, freq)
+    first = ceil_time(hist.index.min().tz_convert(tz)
+                      + pd.Timedelta(days=min_train_days), freq)
     usable_slots = int((end - first) / freq) if end >= first else 0
     folds = max(1, min(folds, usable_slots + 1)) if usable_slots >= 0 and end >= first else 0
     if folds < 1 or end < first:
@@ -600,7 +605,7 @@ def validate_forecast_series(cfg, hist: pd.Series, temp, pv, now,
         origins = [end]
     else:
         step = (end - first) / (folds - 1)
-        origins = [(first + k * step).floor(freq) for k in range(folds)]
+        origins = [floor_time(first + k * step, freq) for k in range(folds)]
         # Rundung aufs Slotraster darf keine doppelten Folds erzeugen.
         origins = list(dict.fromkeys(origins))
 
@@ -660,7 +665,7 @@ def validate_forecast_series(cfg, hist: pd.Series, temp, pv, now,
         # die Langzeithistorie verteilten Origins abzudecken.
         if archive_reader is not None:
             for k in range(min(12, len(origins))):
-                origin = (end - pd.Timedelta(days=7 * k)).floor(freq)
+                origin = floor_time(end - pd.Timedelta(days=7 * k), freq)
                 if origin < first:
                     break
                 futures = archive_reader(origin, origin + horizon)
@@ -1033,6 +1038,77 @@ def _print_block(title, res):
     print(f"  Global-Faktor Ist/Vorhersage: {m['scale_actual_over_pred']:.3f}")
 
 
+def _lies_yaml_dict(path: str, was: str) -> dict:
+    """YAML-Datei als dict lesen; fehlend, abgeschnitten oder kein dict -> {}."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"Hinweis: {was} {path} nicht lesbar ({exc}) - gilt als fehlend.")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _vorheriger_stand(args, cfg) -> tuple:
+    """Bisherigen Bericht und das produktive Profil laden und archivieren.
+
+    Beide UNABHAENGIG voneinander: frueher wurde das Profil nur gelesen, wenn
+    sich vorher der Bericht oeffnen liess. Fehlte der, galt das produktive
+    Profil als nicht vorhanden - jeder Kandidat wurde ungeprueft als "erster
+    belastbarer Stand" befoerdert und das Profil aus dem leeren Stand neu
+    geschrieben. Ein abgeschnittener Bericht beendete den Lauf jede Woche
+    wieder mit yaml.YAMLError.
+    """
+    previous_report = _lies_yaml_dict(args.output, "Bericht")
+    previous_profile = _lies_yaml_dict(cfg.calibration.pv_profile, "Profil")
+    # Vor dem Überschreiben den bislang produktiven Stand als Ausgangspunkt
+    # sichern. Beim ersten Lauf nach dem Upgrade entsteht so bereits ein
+    # echter Vorher/Nachher-Vergleich statt erst ab der übernächsten Woche.
+    previous_generated = (previous_report.get("generated")
+                          or previous_profile.get("generated"))
+    if previous_generated and not args.dry_run:
+        try:
+            from ems import local_history
+            local_history.write_calibration_snapshot(
+                cfg.e3dc_rscp.history_db_path, previous_generated,
+                previous_report, previous_profile)
+        except Exception as exc:   # auch sqlite3.Error (gesperrte Historie)
+            print("Hinweis: bisheriger Kalibrierungsstand nicht archiviert: "
+                  f"{exc}")
+    return previous_report, previous_profile
+
+
+def _schreibe_yaml(path: str, data, sort_keys: bool) -> None:
+    """YAML atomar schreiben: Temp-Datei im selben Verzeichnis, os.replace.
+
+    Der Dienst liest das Profil in jedem Zyklus. Ein open(..., "w") leert die
+    Datei sofort - ein Leser dazwischen (oder ein Abbruch mitten im Schreiben)
+    sah eine leere oder abgeschnittene Datei; an einer Zeilengrenze
+    abgeschnitten ist das gueltiges YAML mit fehlenden Schluesseln."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".kalibrierung-", suffix=".tmp",
+                               dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            yaml.safe_dump(data, fh, allow_unicode=True, sort_keys=sort_keys)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main():
     ap = argparse.ArgumentParser(description="EMS Vorhersage-Kalibrierung")
     ap.add_argument("--config", default="config.yaml")
@@ -1054,32 +1130,11 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    previous_report = {}
-    previous_profile = {}
-    # Vor dem Überschreiben den bislang produktiven Stand als Ausgangspunkt
-    # sichern. Beim ersten Lauf nach dem Upgrade entsteht so bereits ein
-    # echter Vorher/Nachher-Vergleich statt erst ab der übernächsten Woche.
-    try:
-        from ems.local_history import write_calibration_snapshot
-        with open(args.output, encoding="utf-8") as fh:
-            previous_report = yaml.safe_load(fh) or {}
-        try:
-            with open(cfg.calibration.pv_profile, encoding="utf-8") as fh:
-                previous_profile = yaml.safe_load(fh) or {}
-        except OSError:
-            previous_profile = {}
-        previous_generated = (
-            previous_report.get("generated")
-            or previous_profile.get("generated"))
-        if previous_generated and not args.dry_run:
-            write_calibration_snapshot(
-                cfg.e3dc_rscp.history_db_path, previous_generated,
-                previous_report, previous_profile)
-    except (OSError, ValueError, TypeError) as exc:
-        print(f"Hinweis: bisheriger Kalibrierungsstand nicht archiviert: {exc}")
+    previous_report, previous_profile = _vorheriger_stand(args, cfg)
 
     repo = InfluxRepository(cfg)
-    now = pd.Timestamp.now(tz=cfg.general.timezone).floor(f"{cfg.general.slot_minutes}min")
+    now = floor_time(pd.Timestamp.now(tz=cfg.general.timezone),
+                     f"{cfg.general.slot_minutes}min")
     validation = None
     try:
         print(f"Kalibrierung über {args.lookback_days} Tage (Test: letzte {args.test_days} Tage) ...")
@@ -1458,8 +1513,7 @@ def main():
         },
     }
     if not args.dry_run:
-        with open(args.output, "w", encoding="utf-8") as fh:
-            yaml.safe_dump(out, fh, allow_unicode=True, sort_keys=False)
+        _schreibe_yaml(args.output, out, sort_keys=False)
         print(f"\nDetails in {args.output} geschrieben.")
     else:
         print(f"\nDry-run: {args.output}, Profil und Overrides nicht verändert.")
@@ -1467,8 +1521,7 @@ def main():
     # Anwendbares Profil (zeitabhängige Korrekturen) schreiben. Wird von der
     # Pipeline genutzt, wenn calibration.enabled=true (config).
     if (pv or load or previous_profile) and not args.dry_run:
-        with open(cfg.calibration.pv_profile, "w", encoding="utf-8") as fh:
-            yaml.safe_dump(profile, fh, allow_unicode=True, sort_keys=True)
+        _schreibe_yaml(cfg.calibration.pv_profile, profile, sort_keys=True)
         promoted = [
             name for name, value in competition["signals"].items()
             if value.get("promote")]

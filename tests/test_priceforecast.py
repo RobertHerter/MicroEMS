@@ -445,3 +445,19 @@ def test_predict_without_a_complete_day_does_not_guess():
     model, spot, weather, target = _anchor_setup("2026-03-11 10:00")
     partial = spot[spot.index >= pd.Timestamp("2026-03-11", tz=TZ)]
     assert model.predict(target, weather, partial) is None
+
+
+# ---- Pruefung vom 09.12.2026 ---------------------------------------------- #
+def test_to_indices_with_missing_grid_points_reports_a_gap():
+    """zip(locs, POINTS) kuerzte still: mit 5 von 8 Stuetzpunkten kam ein
+    Solarindex von 57 statt 100 heraus - und wurde als Preismerkmal gelernt."""
+    assert to_indices(_payload()[:5]).empty
+
+
+def test_to_indices_with_short_radiation_or_temperature_reports_a_gap():
+    """Nur die Windreihe wurde auf ihre Laenge geprueft; eine Reihe der Laenge
+    1 verteilte numpy still auf alle Stunden."""
+    for feld in ("shortwave_radiation", "temperature_2m"):
+        payload = _payload()
+        payload[2]["hourly"][feld] = payload[2]["hourly"][feld][:1]
+        assert to_indices(payload).empty, feld

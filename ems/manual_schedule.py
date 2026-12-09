@@ -253,6 +253,31 @@ class ManualScheduleRunner:
             self.store.set_status(entry_id, "cancelled", "Vom Benutzer abgebrochen")
             return self.store.get(entry_id)
 
+    def superseded(self) -> list:
+        """Ein direkter Eingriff im Dashboard loest laufende Planeintraege ab.
+
+        Ohne das blieb der Eintrag "running": nach einem Dienstneustart vor
+        seinem Ende nahm ``_tick`` ihn mit der Restdauer wieder auf, und an
+        seinem regulaeren Ende sendete ``_finish`` "auto" - mitten in den
+        direkten Eingriff hinein. Hier wird NICHTS an den E3DC gesendet: der
+        direkte Befehl, der gleich folgt, bestimmt den Modus.
+        Rueckgabe: die IDs der beendeten Eintraege."""
+        beendet = []
+        with self._lock:
+            for row in self.store.active():
+                rid = int(row["id"])
+                if row["status"] != "running" and self._active_id != rid:
+                    continue
+                self.store.set_status(
+                    rid, "cancelled", "Durch direkten Eingriff abgelöst")
+                self._soc_retry_at.pop(rid, None)
+                beendet.append(rid)
+                log.info("Manueller Akku-Plan #%s durch direkten Eingriff "
+                         "abgelöst.", rid)
+            self._active_id = None
+            self._soc_misses = 0
+        return beendet
+
     def delete(self, entry_id: int) -> dict:
         row = self.store.get(entry_id)
         if row is None:

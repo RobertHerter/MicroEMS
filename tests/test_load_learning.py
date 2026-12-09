@@ -178,3 +178,27 @@ def test_a_gap_beyond_the_tolerance_splits_the_run():
     v[12:16] = 2000.0        # 2 h spaeter -> eigener Lauf
     runs = detect_runs(pd.Series(v, index=idx))
     assert len(runs) == 2, [r.slots for r in runs]
+
+
+# ---- Pruefung vom 09.12.2026: Luecken in der Rueckmeldung ----------------- #
+def test_runs_days_apart_are_not_joined_across_missing_rows():
+    """Die Rueckmeldung enthaelt nur Slots MIT Zeilen. War die Steckdose (oder
+    das EMS) zwischen zwei Laeufen offline, lagen die Laeufe in der Reihe
+    direkt hintereinander und wurden zu einem doppelt so langen verschmolzen -
+    MAX_GAP_SLOTS zaehlte Zeilen statt Zeit."""
+    erster = pd.date_range("2026-07-01 10:00", periods=6, freq="15min", tz=TZ)
+    zweiter = pd.date_range("2026-07-04 14:00", periods=6, freq="15min", tz=TZ)
+    reihe = pd.Series(1500.0, index=erster.append(zweiter))
+    laeufe = detect_runs(reihe)
+    assert [len(r.power_w) for r in laeufe] == [6, 6]
+    assert [r.start for r in laeufe] == [erster[0], zweiter[0]]
+
+
+def test_short_hole_inside_a_run_still_counts_as_pause():
+    """Fehlen innerhalb eines Laufs wenige Slots (eine verlorene Meldung),
+    bleibt es EIN Lauf - die Luecke zaehlt wie eine Pause, als 0 W."""
+    idx = pd.date_range("2026-07-01 10:00", periods=8, freq="15min", tz=TZ)
+    reihe = pd.Series(1500.0, index=idx).drop(idx[[3, 4]])
+    laeufe = detect_runs(reihe)
+    assert len(laeufe) == 1
+    assert laeufe[0].power_w == [1500.0] * 3 + [0.0] * 2 + [1500.0] * 3

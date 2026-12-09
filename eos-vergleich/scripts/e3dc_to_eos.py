@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import signal
 import sqlite3
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -140,14 +142,83 @@ def archive_solution_forecast(
 
 
 @contextmanager
-def optimization_lock(path: Path = OPTIMIZATION_LOCK) -> Iterator[None]:
+def optimization_lock(
+    path: Path = OPTIMIZATION_LOCK,
+    timeout: float | None = None,
+    poll_interval: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> Iterator[float | None]:
+    """Serialize both EOS instances; yield the seconds left of ``timeout``.
+
+    Ohne ``timeout`` wartete der Lauf unbegrenzt auf die andere Instanz - und
+    zwar AUSSERHALB des Optimierungsbudgets: bis zu 600 s Warten plus 600 s
+    eigene Optimierung liegen ueber ``TimeoutStartSec=900`` der Units, systemd
+    beendete den Lauf dann mitten in der Optimierung. Mit ``timeout`` zaehlt
+    die Wartezeit gegen dasselbe Budget; der Aufrufer bekommt den Rest.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        remaining: float | None = None
+        if timeout is None:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+        else:
+            started = monotonic_fn()
+            while True:
+                try:
+                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except BlockingIOError:
+                    acquired = False
+                waited = monotonic_fn() - started
+                if acquired:
+                    remaining = max(0.0, timeout - waited)
+                    break
+                if waited >= timeout:
+                    raise TimeoutError(
+                        f"EOS optimization lock {path} still held after "
+                        f"{timeout:.0f}s"
+                    )
+                sleep_fn(poll_interval)
         try:
-            yield
+            yield remaining
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def _exit_on_sigterm(signum: int, frame: Any) -> None:
+    # Weitere SIGTERM duerfen das gerade laufende Zurueckstellen nicht erneut
+    # unterbrechen; systemd schickt nach TimeoutStopSec ohnehin SIGKILL.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def restore_idle(request_fn: Callable[[str, str, Any], dict]) -> list[Exception]:
+    """Put EOS back to DISABLED/900 s; return what could not be done.
+
+    Die Schritte haengen nicht aneinander: scheitert der Moduswechsel (EOS
+    rechnet einkernig, 30 s Timeout), wird das Pruefintervall trotzdem
+    zurueckgestellt - EOS optimiert dann wenigstens nicht mehr im Minutentakt.
+    Gespeichert wird nur, wenn beides gelang: die Konfigurationsdatei enthaelt
+    bis dahin den sicheren Stand, und ein Speichern mit noch aktivem
+    OPTIMIZATION schriebe genau den Zustand fest, den ensure_idle() beim
+    naechsten Lauf reparieren muss.
+    """
+    errors: list[Exception] = []
+    for path, payload in (
+        ("/v1/config/ems/mode", "DISABLED"),
+        ("/v1/config/ems/interval", 900.0),
+    ):
+        try:
+            request_fn("PUT", path, payload)
+        except Exception as exc:
+            errors.append(exc)
+    if not errors:
+        try:
+            request_fn("PUT", "/v1/config/file", None)
+        except Exception as exc:
+            errors.append(exc)
+    return errors
 
 
 def run_optimization(
@@ -165,20 +236,42 @@ def run_optimization(
             url, method, path, payload, timeout=30
         )
     previous = solution_generated_at(url, request_fn)
+    completed = False
     try:
         request_fn("PUT", "/v1/config/ems/interval", 60.0)
         request_fn("PUT", "/v1/config/ems/mode", "OPTIMIZATION")
         deadline = monotonic_fn() + timeout
+        last_error: Exception | None = None
         while monotonic_fn() < deadline:
-            generated = solution_generated_at(url, request_fn)
-            if generated is not None and generated != previous:
-                return generated
+            try:
+                generated = solution_generated_at(url, request_fn)
+            except OSError as exc:
+                # Timeouts, Verbindungsfehler und HTTP-Fehler kommen von urllib
+                # alle als OSError. Waehrend des einkernigen Genetiklaufs sind
+                # ein 30-s-Timeout oder ein 5xx normal: weiter warten, statt
+                # mitten im Lauf auf DISABLED zu schalten und den Stand zu
+                # verlieren. Ein 4xx wird durch Warten nicht besser.
+                if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
+                    raise
+                last_error = exc
+            else:
+                if generated is not None and generated != previous:
+                    completed = True
+                    return generated
             sleep_fn(poll_interval)
-        raise TimeoutError(f"EOS optimization at {url} did not finish within {timeout:.0f}s")
+        raise TimeoutError(
+            f"EOS optimization at {url} did not finish within {timeout:.0f}s"
+            + (f" (last polling error: {last_error})" if last_error else "")
+        )
     finally:
-        request_fn("PUT", "/v1/config/ems/mode", "DISABLED")
-        request_fn("PUT", "/v1/config/ems/interval", 900.0)
-        request_fn("PUT", "/v1/config/file", None)
+        restore_errors = restore_idle(request_fn)
+        for error in restore_errors:
+            print(f"WARNING: EOS idle state not restored: {error!r}", file=sys.stderr)
+        # Nur melden, wenn der Lauf sonst gelungen waere: ein Fehler beim
+        # Zurueckstellen darf die eigentliche Ursache (Timeout, Abbruch) nicht
+        # verdecken.
+        if restore_errors and completed:
+            raise restore_errors[0]
 
 
 def ensure_idle(
@@ -266,7 +359,24 @@ def latest_optimizer_forecast(connection: sqlite3.Connection) -> tuple[str, dict
     return row[0], json.loads(zlib.decompress(row[1]).decode("utf-8"))
 
 
+def forecast_age_minutes(issue_time: str, now: datetime | None = None) -> float | None:
+    """Age of a MicroEMS snapshot; None if its timestamp cannot be read."""
+    try:
+        issued = datetime.fromisoformat(str(issue_time).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    return (current - issued).total_seconds() / 60.0
+
+
 def main() -> None:
+    # Python fuehrt ``finally`` bei SIGTERM von sich aus nicht aus. systemd
+    # beendet den Lauf aber genau so (Start-Timeout, stop, Neustart von Docker
+    # ueber Requires=) - EOS blieb dann auf OPTIMIZATION/60 s stehen. Als
+    # SystemExit laeuft das Zurueckstellen in run_optimization() mit.
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--url", default=DEFAULT_URL)
@@ -279,7 +389,11 @@ def main() -> None:
     parser.add_argument("--optimize", action="store_true",
                         help="Run one EOS optimization and restore DISABLED mode afterwards.")
     parser.add_argument("--optimization-timeout", type=float, default=600,
-                        help="Maximum seconds to wait for a new EOS solution.")
+                        help="Maximum seconds to wait for the shared lock and "
+                             "a new EOS solution.")
+    parser.add_argument("--max-forecast-age-minutes", type=float, default=60,
+                        help="Abort instead of importing a MicroEMS forecast "
+                             "snapshot older than this (0 disables the check).")
     parser.add_argument("--archive-system",
                         help="System id used to archive compact forecast vintages.")
     parser.add_argument("--archive-db", type=Path, default=DEFAULT_FORECAST_ARCHIVE,
@@ -314,6 +428,14 @@ def main() -> None:
         timestamp = row[0].replace(" ", "T")
         # E3DC history is a 15-minute mean-power series. Convert it to EOS'
         # required cumulative kWh meter readings before filtering export rows.
+        # Jede Zeile steht unter dem BEGINN ihres Slots (MicroEMS zieht die
+        # Leistungen dort auf das Slotmittel nach, settle_actual_slots). Der
+        # Zaehlerstand zu diesem Zeitpunkt enthaelt die Energie dieses Slots
+        # also noch nicht: erst ablegen, dann aufsummieren. Andersherum lag
+        # jede Viertelstunde in EOS 15 Minuten zu frueh.
+        if row[0] >= since:
+            for key, value in meters.items():
+                meter_series[key][timestamp] = value
         for key, watts in (
             ("e3dc-house-emr", row[2]),
             ("e3dc-pv-emr", row[1]),
@@ -329,8 +451,6 @@ def main() -> None:
             if value is not None:
                 series[key][timestamp] = (-float(value) if index == 4 else
                                           float(value) / 100.0 if index == 5 else float(value))
-        for key, value in meters.items():
-            meter_series[key][timestamp] = value
 
     # Repair a leftover OPTIMIZATION mode (and, on the import instance, the PV
     # provider) from an earlier run that could not restore the idle state.
@@ -351,6 +471,22 @@ def main() -> None:
     forecast_rows = 0
     if forecast and not args.measurements_only:
         issue_time, payload = forecast
+        # Schreibt MicroEMS keine Snapshots mehr, ist der juengste beliebig
+        # alt. EOS-Import rechnete darauf alle 15 Minuten weiter und
+        # archivierte das Ergebnis als frischen Stand - im Leitstand nicht zu
+        # erkennen. Lieber sichtbar scheitern; die Messwerte sind da schon
+        # uebertragen.
+        age = forecast_age_minutes(issue_time)
+        if (
+            args.max_forecast_age_minutes > 0
+            and age is not None
+            and age > args.max_forecast_age_minutes
+        ):
+            raise SystemExit(
+                f"MicroEMS forecast snapshot {issue_time} is {age:.0f} min old "
+                f"(limit {args.max_forecast_age_minutes:.0f} min); "
+                "not importing it and not optimizing."
+            )
         timestamps = payload["timestamps"]
         values = payload["series"]
         common = {
@@ -383,11 +519,22 @@ def main() -> None:
                 for value in values["feedin_ct_kwh"]
             ],
         })
-        put_prediction(args.url.rstrip("/"), "WeatherImport", {
-            **common,
-            "weather_temp_air": values["ambient_temp_c"],
-            "weather_ghi": values["solar_w_m2"],
-        })
+        # MicroEMS archiviert Aussentemperatur und Strahlung nur, wenn es sie
+        # hat (Wetterausfall, Anlage ohne thermische Lasten). Ein fester
+        # Zugriff brach hier mit KeyError ab - nach dem Import von Last, PV
+        # und Preis, aber vor Optimierung und Archiv.
+        weather = {
+            key: values[name]
+            for key, name in (
+                ("weather_temp_air", "ambient_temp_c"),
+                ("weather_ghi", "solar_w_m2"),
+            )
+            if values.get(name) is not None
+        }
+        if weather:
+            put_prediction(args.url.rstrip("/"), "WeatherImport", {**common, **weather})
+        else:
+            print("MicroEMS forecast has no weather series; WeatherImport skipped.")
         forecast_rows = len(timestamps)
         print(f"Imported MicroEMS forecast {issue_time} with {forecast_rows} 15-minute rows.")
 
@@ -398,9 +545,10 @@ def main() -> None:
     print(f"Exported {exported_rows} E3DC 15-minute measurement rows to EOS.")
 
     if args.optimize:
-        with optimization_lock():
+        with optimization_lock(timeout=args.optimization_timeout) as remaining:
             generated = run_optimization(
-                args.url.rstrip("/"), timeout=args.optimization_timeout
+                args.url.rstrip("/"),
+                timeout=args.optimization_timeout if remaining is None else remaining,
             )
             if args.archive_system:
                 solution = request_json(

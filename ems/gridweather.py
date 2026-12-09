@@ -78,12 +78,19 @@ def to_indices(payload) -> pd.DataFrame:
     wind = np.zeros(len(index))
     solar = np.zeros(len(index))
     temp = np.zeros(len(index))
+    leer = pd.DataFrame(columns=["wind_index", "solar_index", "temp_index"])
+    # zip() kuerzt still: mit weniger Stuetzpunkten fehlte deren Gewicht in
+    # der Summe und der Index fiel entsprechend zu klein aus.
+    if len(locs) != len(POINTS):
+        return leer
     for loc, (_, _, w_wind, w_solar, w_load) in zip(locs, POINTS):
         hourly = loc.get("hourly") or {}
         speed = _column(hourly, "wind_speed_100m")
         rad = _column(hourly, "shortwave_radiation")
         air = _column(hourly, "temperature_2m")
-        if len(speed) != len(index):
+        # Alle drei Reihen pruefen: eine Reihe der Laenge 1 verteilt numpy
+        # sonst still auf alle Stunden.
+        if not (len(speed) == len(rad) == len(air) == len(index)):
             return pd.DataFrame(
                 columns=["wind_index", "solar_index", "temp_index"])
         wind += w_wind * wind_power_fraction(speed)

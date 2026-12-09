@@ -74,7 +74,9 @@ EOS-Optimierungslösungen auf einen 48-Stunden-Vergleich. Gezeigt werden Kosten,
 Netzbezug/-einspeisung, PV, Last, Netzfahrplan, SOC, Batterieabsicht und die
 Zeitpunkte mit der größten Abweichung. EOS-Stundenwerte werden für die synchrone
 Darstellung auf dem 15-Minuten-Raster gehalten und entsprechend gekennzeichnet;
-es findet keine künstliche Interpolation statt.
+es findet keine künstliche Interpolation statt. Die Bilanz summiert alle Systeme
+über dieselben, allen gemeinsamen Zeitpunkte; der SOC steht bei allen am Beginn
+des Zeitschritts.
 
 Die Netzkurve zeigt die physikalisch relevante Nettoleistung als Bruttobezug
 minus Bruttoeinspeisung. Da das EOS-Modell beide Bruttoflüsse in derselben
@@ -85,12 +87,22 @@ Der Dienst `ems-comparison-dashboard.service` schreibt nur lokale EOS-Snapshots
 nach `/opt/eos/comparison/snapshots`. Die Browseroberfläche erhält weder
 Konfigurationsgeheimnisse noch Schreib- oder Steuerendpunkte.
 
+Beantwortet werden nur Anfragen, deren `Host`-Name eine IP-Adresse, ein
+einteiliger Name, der eigene Rechnername oder ein Name mit lokaler Endung
+(`.local`, `.fritz.box`, `.lan` …) ist – Schutz gegen DNS-Rebinding, dieselbe
+Regel wie im MicroEMS-Dashboard. Weitere Namen erlaubt
+`Environment=EMS_COMPARE_ALLOWED_HOSTS=name1,name2` in der Unit (`*` = alle).
+Die Vergleichsdaten werden höchstens einmal je 60 Sekunden neu berechnet.
+
 Der Abschnitt **Mitternachtsfahrplan** bewertet die für den Optimierervergleich
 entscheidenden Ausgangsgrößen gegen die E3DC-Istwerte: Brutto-Netzbezug und
 Batterie-SOC. Für jeden abgeschlossenen lokalen Tag wird ausschließlich der
 erste Fahrplan zwischen 00:00 und 00:30 Uhr verwendet. Alle drei Systeme werden
 auf dasselbe Stundenraster gebracht. Angezeigt werden der Bezugs-MAE in kW und
-der SOC-MAE in Prozentpunkten.
+der SOC-MAE in Prozentpunkten. Das Fenster umfasst 10 Tage – so weit reichen die
+von MicroEMS aufbewahrten Fahrpläne. Kann der Dienst Historie oder Archiv nicht
+lesen, steht das im Abschnitt und in der Fehlerliste, statt wie „noch keine
+Daten“ auszusehen.
 
 Für die Rangfolge wird der Bezugs-MAE auf die gemeinsame 12-kW-Leistungsreferenz
 normiert und gleichgewichtet mit dem SOC-MAE gemittelt. Ein Sieger wird nur aus
@@ -109,9 +121,17 @@ wird nicht als Nullfehler gewertet.
 Die beiden 15-Minuten-Exportdienste erzeugen nach dem Datenimport jeweils eine
 frische Optimierungslösung. Während des Laufs wird EOS vorübergehend auf
 `OPTIMIZATION` mit 60 Sekunden Prüfintervall gesetzt und anschließend auch bei
-Fehler oder Timeout wieder auf `DISABLED`/900 Sekunden zurückgestellt. Ein
-gemeinsames Lock serialisiert Import-EOS und natives EOS, damit die genetischen
-Optimierungen nicht parallel um CPU konkurrieren.
+Fehler, Timeout oder SIGTERM (Stop durch systemd) wieder auf `DISABLED`/900
+Sekunden zurückgestellt. Ein gemeinsames Lock serialisiert Import-EOS und
+natives EOS, damit die genetischen Optimierungen nicht parallel um CPU
+konkurrieren; das Warten auf das Lock zählt gegen dasselbe Budget
+(`--optimization-timeout`).
+
+Ist der jüngste MicroEMS-Snapshot älter als 60 Minuten
+(`--max-forecast-age-minutes`, 0 schaltet die Prüfung ab), endet der Import-Lauf
+nach der Messwertübergabe mit Fehler, statt auf der alten Prognose weiter zu
+optimieren. Fehlende Wetterreihen im Snapshot sind kein Fehler; `WeatherImport`
+erhält dann nur die vorhandenen.
 
 Der zuerst konfigurierte Provider `PVForecastAkkudoktor` wurde am 03.08.2026
 nicht eingesetzt, weil dessen öffentlicher Forecast-Endpunkt für die gültige

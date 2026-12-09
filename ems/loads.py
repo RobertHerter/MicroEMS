@@ -457,7 +457,12 @@ def _add_thermal(prob, ld, inp, N, dt, cl_power, cost_terms, outputs, mqtt_map,
     if modus in ("expected", "p10", "surplus_slot"):
         pv_ref = np.asarray(inp.pv_w, dtype=float)
         if modus == "p10" and getattr(inp, "pv10_w", None) is not None:
-            pv_ref = np.minimum(pv_ref, np.asarray(inp.pv10_w, dtype=float))
+            # Luecken auffuellen wie der Optimierer fuer seine eigene Kopie:
+            # ein einzelnes NaN (real: letzter Nacht-Slot) ergab sonst eine
+            # NaN-Schranke, PuLP warf, und der Zyklus blieb ohne Plan.
+            from .optimizer import _complete_pv10
+            p10, _fehlend, _faktor = _complete_pv10(inp.pv10_w, inp.pv_w)
+            pv_ref = np.minimum(pv_ref, p10)
         grundlast = np.asarray(inp.house_load_w, dtype=float)
         ueberschuss = np.maximum(pv_ref[:N] - grundlast[:N], 0.0)
         for t in range(N):
