@@ -1558,6 +1558,30 @@ def _warn_unknown_keys(raw: dict, quelle: str) -> None:
                    f"{pfad}.stages[{stage.get('name', '?')}]")
 
 
+def _drop_non_finite(node: dict, prefix: str = "") -> list:
+    """NaN/Infinity aus einem Overlay entfernen; Rueckgabe: die Schluesselpfade.
+
+    yaml liest ``.nan`` und ``.inf`` als Zahl. Im Overlay sind sie nie gewollt:
+    sie stammen aus einer fehlerhaften Eingabe und liessen den Optimierer in
+    jedem Zyklus scheitern. Ohne den Eintrag gilt wieder config.yaml."""
+    def kaputt(value) -> bool:
+        if isinstance(value, float):
+            return not math.isfinite(value)
+        if isinstance(value, (list, tuple)):
+            return any(kaputt(v) for v in value)
+        return False
+    entfernt = []
+    for key in list(node):
+        value = node[key]
+        pfad = f"{prefix}{key}"
+        if isinstance(value, dict):
+            entfernt += _drop_non_finite(value, pfad + ".")
+        elif kaputt(value):
+            del node[key]
+            entfernt.append(pfad)
+    return entfernt
+
+
 def load_config(path: str) -> Config:
     """Lädt und validiert die YAML-Konfiguration.
 
@@ -1571,6 +1595,12 @@ def load_config(path: str) -> Config:
         with open(_overrides_path(path), "r", encoding="utf-8") as fh:
             overrides = yaml.safe_load(fh)
         if isinstance(overrides, dict):
+            verworfen = _drop_non_finite(overrides)
+            if verworfen:
+                log.warning(
+                    "Overlay %s: %s ist keine endliche Zahl - Eintrag "
+                    "verworfen, es gilt der Wert aus der Konfiguration.",
+                    _overrides_path(path), ", ".join(verworfen))
             _deep_merge(raw, overrides)
     except FileNotFoundError:
         pass          # kein Overlay - Normalfall einer frischen Installation

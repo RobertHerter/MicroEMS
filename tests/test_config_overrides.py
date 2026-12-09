@@ -575,3 +575,28 @@ def test_control_switched_off_does_not_break_curtailment_config(
     save_override(str(cfg), "e3dc_rscp.control_enabled", True)
     c = load_config(str(cfg))
     assert c.e3dc_rscp.curtailment_control_enabled is True
+
+
+def test_non_finite_overlay_values_are_dropped_with_a_warning(tmp_path, caplog):
+    """yaml liest ``.nan`` und ``.inf`` als Zahl. Ein solcher Wert im Overlay
+    (frueher ueber das Dashboard moeglich) liess den Optimierer in jedem Zyklus
+    scheitern. Er wird verworfen - es gilt wieder der Wert aus config.yaml -
+    statt den Dienststart zu verhindern."""
+    import logging
+    import pathlib
+    import shutil
+    from ems.config import load_config
+    wurzel = pathlib.Path(__file__).resolve().parents[1]
+    cfg = tmp_path / "config.yaml"
+    shutil.copy(wurzel / "config.example.yaml", cfg)
+    basis = load_config(str(cfg))
+    (tmp_path / "config_overrides.yaml").write_text(yaml.safe_dump({
+        "house_battery": {"capacity_wh": float("nan"),
+                          "max_discharge_w": float("inf")},
+        "optimization": {"charge_strategy": "peak"}}), encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        c = load_config(str(cfg))
+    assert c.house_battery.capacity_wh == basis.house_battery.capacity_wh
+    assert c.house_battery.max_discharge_w == basis.house_battery.max_discharge_w
+    assert c.optimization.charge_strategy == "peak"     # der Rest gilt weiter
+    assert any("house_battery.capacity_wh" in r.getMessage() for r in caplog.records)

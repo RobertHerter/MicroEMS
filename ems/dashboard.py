@@ -1517,6 +1517,7 @@ def _load_profile_block(config) -> str:
 <div class="hint" id="lp-hint"></div>
 <script>(function(){
  const g=id=>document.getElementById(id);
+ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
  const num=(v,d)=>(typeof v==='number'&&isFinite(v)?v.toLocaleString('de-DE',{maximumFractionDigits:d==null?0:d}):'–');
  function bars(p){
   if(!p||!p.length)return '';
@@ -1535,9 +1536,9 @@ def _load_profile_block(config) -> str:
    g('lp-summary').textContent=learned+'/'+rows.length+' gelernt · '+inUse+' in der Planung';
    g('lp-tiles').innerHTML=rows.map(function(x){
     const learned=x.learned;
-    if(!learned)return '<div class="tile"><div class="v">–</div><div class="l">'+x.name+'</div><div class="s">'+(x.reason||'noch nichts gelernt')+'</div></div>';
+    if(!learned)return '<div class="tile"><div class="v">–</div><div class="l">'+esc(x.name)+'</div><div class="s">'+esc(x.reason||'noch nichts gelernt')+'</div></div>';
     return '<div class="tile'+(x.in_use?'':' warn')+'"><div class="v">'+num(learned.runtime_minutes)+' min</div>'
-      +'<div class="l">'+x.name+'</div>'
+      +'<div class="l">'+esc(x.name)+'</div>'
       +'<div class="s">'+learned.n_runs+' Läufe · '+num(learned.energy_kwh,2)+' kWh · Spitze '+num(learned.peak_w)+' W'
       +(x.in_use?' · in der Planung':' · noch nicht übernommen')+'</div>'
       +bars(learned.power_w)+'</div>';
