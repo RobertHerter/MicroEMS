@@ -11,11 +11,26 @@ Environment=EMS_COMPARE_HOST=0.0.0.0
 Environment=EMS_COMPARE_PORT=8530
 Restart=on-failure
 RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
+# Eigener Systembenutzer, weder root noch ems: der Leitstand ist ohne
+# Anmeldung im Netz erreichbar und braucht nur Lesezugriff - auf das
+# Vergleichsarchiv in /opt/eos/comparison (gehoert ems, fuer andere lesbar)
+# und auf /opt/ems/last_run_debug.json (644). Die MicroEMS-Historie oeffnet er
+# nicht mehr. /opt/ems/config.yaml mit den Zugangsdaten ist 600 ems:ems: DAS
+# schuetzt sie vor diesem Dienst, dauerhaft und ohne Zutun von systemd.
+# Anlegen: useradd --system --no-create-home --shell /usr/sbin/nologin eos-leitstand
+User=eos-leitstand
+Group=eos-leitstand
+NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectSystem=strict
+ProtectHome=yes
 ReadWritePaths=/opt/eos/comparison/snapshots
-ProtectHome=true
+# Nur die zweite Schicht - der eigentliche Schutz der EMS-Konfiguration sind
+# die Dateirechte (siehe oben). Diese Zeile allein haelt nur bis zum naechsten
+# Speichern: MicroEMS ersetzt beide Dateien (os.replace), und die neue Datei
+# ist im laufenden Dienst wieder sichtbar, bis er neu gestartet wird. Mit "-",
+# weil es die Overrides-Datei nicht auf jeder Anlage gibt.
+InaccessiblePaths=-/opt/ems/config.yaml -/opt/ems/config_overrides.yaml
 
 [Install]
 WantedBy=multi-user.target

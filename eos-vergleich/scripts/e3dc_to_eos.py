@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -13,15 +14,25 @@ import urllib.error
 import urllib.request
 import zlib
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
+from zoneinfo import ZoneInfo
 
 
 DEFAULT_DB = Path("/opt/ems/e3dc_history.sqlite")
 DEFAULT_URL = "http://127.0.0.1:8513"
-OPTIMIZATION_LOCK = Path("/run/lock/eos-comparison-optimization.lock")
 DEFAULT_FORECAST_ARCHIVE = Path("/opt/eos/comparison/forecast_history.sqlite")
+# Neben dem Archiv statt in /run/lock: die Units laufen ohne root unter
+# ProtectSystem=strict und duerfen nur dieses Verzeichnis beschreiben. Der
+# feste Pfad haengt bewusst nicht an --archive-db - beide Instanzen muessen
+# dieselbe Datei sperren.
+OPTIMIZATION_LOCK = Path("/opt/eos/comparison/optimization.lock")
+# Der Leitstand bewertet die letzten QUALITY_LOOKBACK_DAYS (10) Tage und kann
+# die Historie nicht selbst oeffnen (WAL + ProtectSystem=strict). Jeder Lauf
+# legt deshalb dieses Fenster mit Reserve im Vergleichsarchiv ab.
+LEITSTAND_ACTUALS_DAYS = 14
+DEFAULT_TIMEZONE = "Europe/Berlin"
 
 
 def request_json(
@@ -141,6 +152,146 @@ def archive_solution_forecast(
     return inserted
 
 
+def _parse_utc(raw: Any) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def read_micro_midnight_plans(
+    connection: Any, days: Iterable[date], tz: ZoneInfo
+) -> dict[str, tuple[str, bytes]]:
+    """Return per local day the first MicroEMS plan issued 00:00-00:30.
+
+    Dieselbe Auswahl wie im Leitstand (_first_local_midnight_row): der
+    frueheste optimale Lauf der ersten halben Stunde, unabhaengig davon, mit
+    welchem Zeitversatz ``generated`` abgelegt ist. Zuerst werden nur die
+    Zeitstempel gelesen und die Nutzdaten danach allein fuer die gewaehlten
+    Laeufe - debug_snapshot haelt 1000 Laeufe mit je rund 11 kB, und gesucht
+    wird in aller Regel genau ein Tag. Abgelegt wird nur, was der Leitstand
+    auswertet; ``house_soc_percent`` bleibt wie in MicroEMS der Stand am ENDE
+    des Slots.
+    """
+    wanted = {day.isoformat(): day for day in days}
+    if not wanted:
+        return {}
+    try:
+        runs = connection.execute(
+            "SELECT rowid, generated FROM debug_snapshot WHERE status='Optimal'"
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # Aeltere Historie ohne die Tabelle: dann gibt es schlicht keine
+        # MicroEMS-Fahrplaene - kein Grund, den Messwertexport abzubrechen.
+        print(f"No MicroEMS midnight plans available: {exc}")
+        return {}
+    first: dict[str, tuple[datetime, int, str]] = {}
+    for rowid, generated in runs:
+        issued = _parse_utc(generated)
+        if issued is None:
+            continue
+        local = issued.astimezone(tz)
+        key = local.date().isoformat()
+        if key not in wanted or (local.hour, local.minute) >= (0, 30):
+            continue
+        if key not in first or issued < first[key][0]:
+            first[key] = (issued, rowid, generated)
+    plans: dict[str, tuple[str, bytes]] = {}
+    for key, (_, rowid, generated) in sorted(first.items()):
+        row = connection.execute(
+            "SELECT payload FROM debug_snapshot WHERE rowid=?", (rowid,)
+        ).fetchone()
+        try:
+            snapshot = json.loads(zlib.decompress(row[0]).decode("utf-8"))
+            compact = {
+                "timestamps": snapshot["inputs"]["index"],
+                "grid_import_w": snapshot["plan"]["grid_import_w"],
+                "grid_export_w": snapshot["plan"]["grid_export_w"],
+                "house_soc_percent": snapshot["plan"]["house_soc_percent"],
+            }
+        except (KeyError, TypeError, ValueError, zlib.error) as exc:
+            print(f"MicroEMS midnight plan {generated} is unreadable: {exc!r}")
+            continue
+        plans[key] = (generated, zlib.compress(
+            json.dumps(compact, separators=(",", ":")).encode("utf-8"), level=6
+        ))
+    return plans
+
+
+LEITSTAND_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS micro_actuals ("
+    "ts TEXT PRIMARY KEY, grid_w REAL, soc REAL)",
+    "CREATE TABLE IF NOT EXISTS micro_midnight_plans ("
+    "day TEXT PRIMARY KEY, generated TEXT NOT NULL, payload BLOB NOT NULL)",
+)
+
+
+def archived_plan_days(database: Path) -> set[str]:
+    """Local days whose MicroEMS midnight plan is already in the archive."""
+    if not database.exists():
+        return set()
+    connection = sqlite3.connect(database, timeout=30)
+    try:
+        return {row[0] for row in connection.execute(
+            "SELECT day FROM micro_midnight_plans"
+        )}
+    except sqlite3.OperationalError:   # Archiv aus der Zeit vor dieser Tabelle
+        return set()
+    finally:
+        connection.close()
+
+
+def archive_leitstand_inputs(
+    database: Path,
+    actuals: Iterable[tuple[str, Any, Any]],
+    plans: dict[str, tuple[str, bytes]],
+    retention_days: int = 120,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Store what the dashboard needs from the MicroEMS history.
+
+    ``actuals`` sind (ts, grid_w, soc) mit dem Zeitstempel unveraendert aus
+    der Historie. Sie werden ERSETZT: MicroEMS zieht die Leistung eines Slots
+    bis zu eine Stunde lang auf das Slotmittel nach. Der Fahrplan eines Tages
+    wird dagegen nur einmal abgelegt und nie ueberschrieben - beide
+    Exportlaeufe (Import-Instanz :00, native Instanz :01) schreiben in dieselbe
+    Datei, und der bewertete Stand darf nicht an ihrer Reihenfolge haengen.
+    Alles in EINER Transaktion; SQLite laesst den jeweils anderen Lauf bis zu
+    30 s warten statt zu scheitern.
+    """
+    current = now or datetime.now(timezone.utc)
+    cutoff = current.astimezone(timezone.utc) - timedelta(days=max(1, int(retention_days)))
+    database.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(database, timeout=30)
+    try:
+        with connection:
+            for statement in LEITSTAND_SCHEMA:
+                connection.execute(statement)
+            stored = connection.executemany(
+                "INSERT INTO micro_actuals(ts,grid_w,soc) VALUES(?,?,?) "
+                "ON CONFLICT(ts) DO UPDATE SET grid_w=excluded.grid_w, soc=excluded.soc",
+                list(actuals),
+            ).rowcount
+            added = 0
+            for day, (generated, payload) in plans.items():
+                added += connection.execute(
+                    "INSERT OR IGNORE INTO micro_midnight_plans(day,generated,payload) "
+                    "VALUES(?,?,?)",
+                    (day, generated, sqlite3.Binary(payload)),
+                ).rowcount
+            connection.execute(
+                "DELETE FROM micro_actuals WHERE ts < ?", (cutoff.isoformat(),)
+            )
+            connection.execute(
+                "DELETE FROM micro_midnight_plans WHERE day < ?",
+                (cutoff.date().isoformat(),),
+            )
+    finally:
+        connection.close()
+    return max(0, stored), added
+
+
 @contextmanager
 def optimization_lock(
     path: Path = OPTIMIZATION_LOCK,
@@ -158,7 +309,10 @@ def optimization_lock(
     die Wartezeit gegen dasselbe Budget; der Aufrufer bekommt den Rest.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as lock_file:
+    # Nur lesend oeffnen (und anlegen, falls sie fehlt): flock braucht kein
+    # Schreibrecht. Mit "w" scheiterte der Dienstbenutzer an einer Sperrdatei,
+    # die eine noch als root laufende Unit angelegt hat.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_CREAT, 0o644)) as lock_file:
         remaining: float | None = None
         if timeout is None:
             fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -400,16 +554,48 @@ def main() -> None:
                         help="SQLite archive for EOS forecast vintages.")
     parser.add_argument("--archive-retention-days", type=int, default=120,
                         help="Retention for compact EOS forecast vintages.")
+    parser.add_argument("--timezone", default=DEFAULT_TIMEZONE,
+                        help="Local timezone that defines the midnight plan of a day.")
     args = parser.parse_args()
 
     since = (datetime.now(timezone.utc) - timedelta(hours=args.hours)).isoformat()
+    # Nur die Laeufe der Units (mit --archive-system) fuellen das Archiv des
+    # Leitstands; ein Handaufruf soll nicht nebenbei hineinschreiben.
+    local_zone = ZoneInfo(args.timezone)
+    today = datetime.now(local_zone).date()
+    archived_days = archived_plan_days(args.archive_db) if args.archive_system else set()
+    missing_days = [
+        day for day in (
+            today - timedelta(days=offset)
+            for offset in range(LEITSTAND_ACTUALS_DAYS + 1)
+        )
+        if args.archive_system and day.isoformat() not in archived_days
+    ]
     connection = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     rows = connection.execute(
         "SELECT ts, pv_w, house_w, grid_w, battery_w, soc FROM actuals "
         "ORDER BY ts"
     ).fetchall()
     forecast = latest_optimizer_forecast(connection)
+    midnight_plans = read_micro_midnight_plans(connection, missing_days, local_zone)
     connection.close()
+
+    if args.archive_system:
+        # Vor allem, was EOS betrifft: Istwerte und Fahrplaene sollen auch dann
+        # beim Leitstand ankommen, wenn EOS gerade nicht erreichbar ist.
+        window_start = (
+            datetime.now(timezone.utc) - timedelta(days=LEITSTAND_ACTUALS_DAYS)
+        ).isoformat()
+        stored, added = archive_leitstand_inputs(
+            args.archive_db,
+            [(row[0], row[3], row[5]) for row in rows if row[0] >= window_start],
+            midnight_plans,
+            retention_days=args.archive_retention_days,
+        )
+        print(
+            f"Archived {stored} MicroEMS actual rows and {added} new midnight "
+            "plan(s) for the comparison dashboard."
+        )
 
     columns = {
         # MicroEMS: + = charge. EOS: + = discharge.

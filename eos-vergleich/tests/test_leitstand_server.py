@@ -124,38 +124,64 @@ class ServerTestCase(unittest.TestCase):
 class QualityReadErrorTest(ServerTestCase):
     NOW = datetime(2026, 8, 6, 12, tzinfo=ZoneInfo("Europe/Berlin"))
 
-    def test_unlesbare_historie_wird_gemeldet_statt_still_leer_zu_bleiben(self):
-        # Unter ProtectSystem=strict kann SQLite die WAL-Begleitdateien der
-        # Historie nicht anlegen: "unable to open database file". Der Abschnitt
-        # blieb dann leer ("Noch kein abgeschlossener Tag") - ohne jede Meldung.
+    def test_unlesbares_archiv_wird_gemeldet_statt_still_leer_zu_bleiben(self):
+        # Ein Lesefehler sah aus wie "noch kein abgeschlossener Tag": der
+        # Abschnitt blieb leer, ohne dass irgendwo ein Fehler stand.
         with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "forecast_history.sqlite"
+            archive.write_bytes(b"das ist keine SQLite-Datei" * 64)
             quality = SERVER.build_forecast_quality(
-                micro_db=Path(directory) / "nicht-lesbar.sqlite",
-                eos_archive_db=Path(directory) / "fehlt.sqlite",
-                now=self.NOW, lookback_days=3,
+                archive_db=archive, now=self.NOW, lookback_days=3,
             )
 
         self.assertEqual(quality["days"], [])
         self.assertEqual(len(quality["errors"]), 1, quality["errors"])
-        self.assertIn("unable to open database file", quality["errors"][0])
+        self.assertIn("MicroEMS-Istwerte nicht lesbar", quality["errors"][0])
+        self.assertIn("not a database", quality["errors"][0])
 
-    def test_fehlendes_eos_archiv_ist_kein_fehler(self):
-        # Vor dem ersten archivierten Stand gibt es die Datei schlicht nicht.
+    def test_fehlendes_archiv_ist_kein_fehler(self):
+        # Vor dem ersten Exportlauf gibt es die Datei schlicht nicht.
         with tempfile.TemporaryDirectory() as directory:
-            micro_db = Path(directory) / "micro.sqlite"
-            connection = sqlite3.connect(micro_db)
+            quality = SERVER.build_forecast_quality(
+                archive_db=Path(directory) / "fehlt.sqlite",
+                now=self.NOW, lookback_days=3,
+            )
+
+        self.assertEqual((quality["days"], quality["errors"]), ([], []))
+
+    def test_archiv_aus_der_zeit_vor_der_umstellung_ist_kein_fehler(self):
+        # Direkt nach dem Update enthaelt das Archiv nur die EOS-Staende; die
+        # Tabellen fuer Istwerte und MicroEMS-Fahrplaene legt erst der naechste
+        # Exportlauf an. Das ist "noch keine Daten", kein Lesefehler.
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "forecast_history.sqlite"
+            connection = sqlite3.connect(archive)
             connection.execute(
-                "CREATE TABLE actuals (ts TEXT PRIMARY KEY, pv_w REAL, house_w REAL, "
-                "grid_w REAL, battery_w REAL, soc REAL)"
+                "CREATE TABLE forecast_snapshots (system_id TEXT NOT NULL, "
+                "issue_ts TEXT NOT NULL, payload BLOB NOT NULL, "
+                "PRIMARY KEY(system_id, issue_ts))"
             )
             connection.commit()
             connection.close()
             quality = SERVER.build_forecast_quality(
-                micro_db=micro_db, eos_archive_db=Path(directory) / "fehlt.sqlite",
-                now=self.NOW, lookback_days=3,
+                archive_db=archive, now=self.NOW, lookback_days=3,
+            )
+            micro = SERVER._read_micro_midnight_dispatch(
+                archive, self.NOW.date(), ZoneInfo("Europe/Berlin"), problems := []
             )
 
-        self.assertEqual(quality["errors"], [])
+        self.assertEqual((quality["days"], quality["errors"]), ([], []))
+        self.assertEqual((micro, problems), ((None, {}), []))
+
+    def test_leitstand_oeffnet_die_microems_historie_nicht_mehr(self):
+        # Die Historie laeuft im WAL-Modus; unter ProtectSystem=strict kann der
+        # Leitstand die Begleitdateien in /opt/ems nicht anlegen ("unable to
+        # open database file", gemessen 09.12.2026). Er liest deshalb nur noch
+        # das Vergleichsarchiv, das der Export fuellt.
+        source = (COMPARISON / "server.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("e3dc_history", source)
+        self.assertFalse(hasattr(SERVER, "MICROEMS_DB"))
 
     def test_lesefehler_der_auswertung_stehen_in_der_fehlerliste_des_leitstands(self):
         quality = {
