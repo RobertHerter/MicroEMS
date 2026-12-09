@@ -799,6 +799,12 @@ class DashboardConfig:
     # Schützt den realen Steuerpfad vor versehentlichem/böswilligem Befehls-
     # sturm. 0 = unbegrenzt.
     control_rate_limit_per_min: int = 60
+    # Zusaetzliche Namen, unter denen das Dashboard angesprochen werden darf
+    # (Host-Header). IP-Adressen, einteilige Namen und lokale Endungen
+    # (.local, .fritz.box, .lan ...) gelten immer; alles andere lehnt der
+    # Server als moegliches DNS-Rebinding ab. Noetig z.B. hinter einem
+    # Reverse-Proxy mit oeffentlichem Namen. "*" schaltet die Pruefung ab.
+    allowed_hosts: list = field(default_factory=list)
 
 
 @dataclass
@@ -1933,6 +1939,7 @@ def load_config(path: str) -> Config:
         controls_enabled=_cfg_bool(d, "controls_enabled", False, "dashboard"),
         config_editor_enabled=_cfg_bool(d, "config_editor_enabled", False, "dashboard"),
         control_rate_limit_per_min=int(d.get("control_rate_limit_per_min", 60)),
+        allowed_hosts=[str(h) for h in (d.get("allowed_hosts") or [])],
     )
 
     cal = raw.get("calibration", {})

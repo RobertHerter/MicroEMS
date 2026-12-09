@@ -896,6 +896,18 @@ def _dispatch_control(action, payload, *, config, publisher, e3dc, config_path,
         name = str(payload.get("name", ""))
         ld = find_load(name)
         slug = _lslug(name)          # Overlay-/Spalten-Konvention (config_overrides)
+        # ERST alles pruefen und umwandeln, DANN anwenden: ein ungueltiger
+        # Parameter darf keine halbe Aenderung hinterlassen (Schalter und
+        # fruehere Parameter waren sonst schon gesetzt und im Overlay).
+        allowed = load_params.get(ld.type, {})
+        params = payload.get("params") or {}
+        if not isinstance(params, dict):
+            raise ValueError("params muss ein Objekt sein")
+        casts = {}
+        for key, val in params.items():
+            if key not in allowed:
+                raise ValueError(f"Parameter {key!r} für {ld.type} nicht erlaubt")
+            casts[key] = allowed[key](val)
         changed = {}
         if "enabled" in payload:
             en = bool(payload["enabled"])
@@ -909,11 +921,7 @@ def _dispatch_control(action, payload, *, config, publisher, e3dc, config_path,
             save_override(config_path,
                           f"controllable_loads_overrides.{slug}.enabled", en)
             changed["enabled"] = en
-        allowed = load_params.get(ld.type, {})
-        for key, val in (payload.get("params") or {}).items():
-            if key not in allowed:
-                raise ValueError(f"Parameter {key!r} für {ld.type} nicht erlaubt")
-            cast = allowed[key](val)
+        for key, cast in casts.items():
             setattr(ld, key, cast)
             save_override(config_path,
                           f"controllable_loads_overrides.{slug}.{key}", cast)

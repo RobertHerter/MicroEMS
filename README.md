@@ -673,6 +673,13 @@ Der HTTP-Server liefert das Dashboard und JSON-Endpunkte: `/api/data.json`
 Die gesamte Weboberfläche lässt sich mit **Basic Auth** absichern
 (`dashboard.username`/`password`; leer = ungeschützt).
 
+Der Server beantwortet nur Anfragen, deren `Host`-Name zum eigenen Netz gehört:
+IP-Adressen, einteilige Namen (`raspberrypi`) und lokale Endungen (`.local`,
+`.fritz.box`, `.lan` …). Das verhindert, dass eine fremde Webseite das Dashboard
+über den Browser eines Heimnetz-Geräts anspricht (DNS-Rebinding). Läuft das
+Dashboard unter einem anderen Namen – etwa hinter einem Reverse-Proxy –, gehört
+dieser Name in `dashboard.allowed_hosts`; sonst antwortet der Server mit 403.
+
 ### Konfiguration im Browser bearbeiten
 
 Der Editor ist bewusst nur verfügbar, wenn alle drei Schutzbedingungen erfüllt

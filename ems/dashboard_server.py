@@ -5,9 +5,13 @@ alle Namen; der Logger bleibt ``ems.main``.
 """
 from __future__ import annotations
 
+import functools
+import ipaddress
 import json
 import logging
+import math
 import re
+import socket
 import threading
 import time as _time
 from collections import deque
@@ -45,6 +49,126 @@ def _cross_site_post(headers) -> bool:
         return True
     host = (headers.get("Host") or "").strip().lower()
     return not origin_host or origin_host != host
+
+
+# Obergrenzen fuer Request-Bodys. Vorher las der Server jede angekuendigte
+# Laenge ungeprueft in den Speicher - ein einziger grosser POST konnte den
+# Dienst auf dem Pi in den Speichermangel treiben. Steuerbefehle sind winzig;
+# der Ingest darf groesser sein (ein Jahr Hauslast im 15-min-Raster ~1,5 MiB).
+MAX_BODY_BYTES = 1024 * 1024
+MAX_INGEST_BYTES = 16 * 1024 * 1024
+
+# Namensendungen, die nur im eigenen Netz aufloesbar sind (siehe host_allowed).
+_LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal",
+                   ".intranet", ".localdomain", ".fritz.box")
+
+
+@functools.lru_cache(maxsize=1)
+def _own_names() -> frozenset:
+    try:
+        return frozenset({socket.gethostname().strip().lower().rstrip(".")})
+    except OSError:
+        return frozenset()
+
+
+def host_allowed(host: str, extra=()) -> bool:
+    """Ist der ``Host``-Header ein Name, unter dem das Dashboard zu Recht
+    angesprochen wird? Schutz gegen DNS-Rebinding.
+
+    Beim Rebinding laesst eine fremde Webseite ihren EIGENEN Namen auf die
+    Adresse des Pi zeigen. Der Browser haelt die Anfragen dann fuer
+    seiteneigen: ``Origin`` und ``Host`` stimmen ueberein, die CSRF-Pruefung
+    (_cross_site_post) greift nicht - die Seite konnte so lesen und steuern,
+    ohne Passwort sogar von aussen angestossen. Der Angreifer braucht dafuer
+    aber einen Namen, den er selbst im DNS verwaltet. Durchgelassen wird
+    deshalb, was das nicht sein kann:
+
+      * kein Host-Header (Geraete ohne Browser, HTTP/1.0),
+      * IP-Adressen,
+      * einteilige Namen (``localhost``, ``raspberrypi``) und der eigene
+        Rechnername,
+      * Namen mit rein lokaler Endung (``.local``, ``.fritz.box``, ``.lan`` ...),
+      * was unter ``dashboard.allowed_hosts`` steht (``*`` = alles, etwa
+        hinter einem Reverse-Proxy mit eigenem Namen).
+    """
+    name = (host or "").strip().lower()
+    if not name:
+        return True
+    if name.startswith("["):                 # [IPv6]:port
+        name = name[1:].split("]", 1)[0]
+    elif name.count(":") == 1:               # name:port / IPv4:port
+        name = name.rsplit(":", 1)[0]
+    name = name.rstrip(".")
+    erlaubt = {str(e).strip().lower().rstrip(".") for e in (extra or ())}
+    if "*" in erlaubt or name in erlaubt:
+        return True
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    if "." not in name or name in _own_names():
+        return True
+    return name.endswith(_LOCAL_SUFFIXES)
+
+
+def _power_profile(value):
+    """Dashboard-Payload -> sichere 15-min-Leistungskurve oder None."""
+    if value in (None, ""):
+        return None
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("power_profile_w muss eine Liste sein")
+    if len(value) > 192:
+        raise ValueError("Leistungskurve darf höchstens 192 Werte enthalten")
+    out = [float(x) for x in value]
+    if any(not np.isfinite(x) or x < 0.0 or x > 100000.0 for x in out):
+        raise ValueError("Leistungskurve enthält ungültige Wattwerte")
+    return out or None
+
+
+def _bounded(key: str, cast, low: float, high: float):
+    """Umwandlung eines Dashboard-Werts mit Bereichspruefung.
+
+    Die blosse Typumwandlung (float/int) liess NaN, Infinity und beliebig
+    abwegige Zahlen durch. json.loads nimmt die Literale ``NaN``/``Infinity``
+    an; der Wert landete im Overlay, und der Optimierer scheiterte danach in
+    JEDEM Zyklus (PulpError), auch ueber Neustarts hinweg."""
+    def convert(value):
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f"{key}: Zahl erwartet")
+        try:
+            number = cast(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{key}: Zahl erwartet") from None
+        if not (math.isfinite(number) and low <= number <= high):
+            raise ValueError(
+                f"{key} muss zwischen {low:g} und {high:g} liegen")
+        return number
+    return convert
+
+
+# Kernparameter, die im Dashboard je Lasttyp editierbar sind (Whitelist), mit
+# ihrem zulaessigen Bereich. Die Bereiche sind bewusst weit - sie sollen
+# Unsinn abfangen, nicht die Auslegung der Anlage vorschreiben.
+LOAD_PARAMS = {
+    "thermal": {
+        "target_c": _bounded("target_c", float, -50.0, 150.0),
+        "min_c": _bounded("min_c", float, -50.0, 150.0),
+        "max_c": _bounded("max_c", float, -50.0, 150.0),
+        "surface_m2": _bounded("surface_m2", float, 0.0, 100000.0),
+        "solar_absorption": _bounded("solar_absorption", float, 0.0, 1.0),
+        "min_on_minutes": _bounded("min_on_minutes", int, 0, 1440),
+        "min_off_minutes": _bounded("min_off_minutes", int, 0, 1440),
+    },
+    "deferrable": {
+        "power_w": _bounded("power_w", float, 0.0, 100000.0),
+        "runtime_minutes": _bounded("runtime_minutes", float, 0.0, 2880.0),
+        "window_from_hour": _bounded("window_from_hour", int, 0, 24),
+        "window_to_hour": _bounded("window_to_hour", int, 0, 24),
+        "deadline_hours": _bounded("deadline_hours", float, 0.0, 168.0),
+        "power_profile_w": _power_profile,
+    },
+}
 
 
 class _RateLimiter:
@@ -172,13 +296,12 @@ def _resolve_get_route(path: str, config, *, has_schedule_runner: bool):
 
 def start_dashboard_server(config: Config, publisher=None, e3dc=None,
                            config_path: str = "config.yaml",
-                           schedule_runner=None) -> None:
+                           schedule_runner=None):
     """Startet im Dienstmodus einen kleinen HTTP-Server, der das Dashboard
     im Browser abrufbar macht (http://<host>:<port>/). Läuft als Daemon-Thread.
 
     publisher/e3dc: Laufzeit-Mechanik für die interaktive Steuerung
     (/api/control/*); config_path: Basis für die Overlay-Persistenz."""
-    import functools
     import http.server
     import os
     import threading
@@ -358,30 +481,6 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             live_cache["at"], live_cache["data"] = mono, data
             return dict(data)
 
-    def _power_profile(value):
-        """Dashboard-Payload -> sichere 15-min-Leistungskurve oder None."""
-        if value in (None, ""):
-            return None
-        if not isinstance(value, (list, tuple)):
-            raise ValueError("power_profile_w muss eine Liste sein")
-        if len(value) > 192:
-            raise ValueError("Leistungskurve darf höchstens 192 Werte enthalten")
-        out = [float(x) for x in value]
-        if any(not np.isfinite(x) or x < 0.0 or x > 100000.0 for x in out):
-            raise ValueError("Leistungskurve enthält ungültige Wattwerte")
-        return out or None
-
-    # Kernparameter, die im Dashboard je Lasttyp editierbar sind (Whitelist).
-    _LOAD_PARAMS = {
-        "thermal": {"target_c": float, "min_c": float, "max_c": float,
-                   "surface_m2": float, "solar_absorption": float,
-                   "min_on_minutes": int, "min_off_minutes": int},
-        "deferrable": {"power_w": float, "runtime_minutes": float,
-                       "window_from_hour": int, "window_to_hour": int,
-                       "deadline_hours": float,
-                       "power_profile_w": _power_profile},
-    }
-
     def _find_load(name):
         for ld in getattr(config, "controllable_loads", []):
             if ld.name == name:
@@ -394,9 +493,71 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
         return _main._dispatch_control(
             action, payload, config=config, publisher=publisher, e3dc=e3dc,
             config_path=config_path, schedule_runner=schedule_runner,
-            find_load=_find_load, load_params=_LOAD_PARAMS)
+            find_load=_find_load, load_params=LOAD_PARAMS)
+
+    allowed_hosts = tuple(getattr(config.dashboard, "allowed_hosts", None) or ())
+    rejected_hosts: set = set()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
+        def _error(self, code: int, message: str) -> None:
+            """Fehlerantwort als UTF-8-Klartext.
+
+            NICHT send_error mit eigenem Text: der landet in der Statuszeile,
+            und die kann nur Latin-1. Schon der Gedankenstrich in "Zu viele
+            Steuerbefehle – bitte kurz warten" loeste einen UnicodeEncodeError
+            aus - der Client bekam statt 429 eine abgebrochene Verbindung."""
+            body = str(message).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def send_error(self, code, message=None, explain=None):
+            # Sicherheitsnetz fuer verbliebene Aufrufe (auch aus der
+            # Basisklasse): die Statuszeile vertraegt weder Zeichen jenseits
+            # von Latin-1 noch Zeilenumbrueche.
+            if message is not None:
+                message = " ".join(str(message).split()).encode(
+                    "latin-1", "replace").decode("latin-1")
+            super().send_error(code, message, explain)
+
+        def _host_ok(self) -> bool:
+            """Host-Header pruefen (DNS-Rebinding, siehe host_allowed). Bei
+            Fehlschlag wird 403 gesendet und False zurueckgegeben."""
+            host = self.headers.get("Host") or ""
+            if host_allowed(host, allowed_hosts):
+                return True
+            if host not in rejected_hosts and len(rejected_hosts) < 50:
+                rejected_hosts.add(host)
+                log.warning(
+                    "Dashboard: Anfrage mit fremdem Host-Header %r abgelehnt "
+                    "(DNS-Rebinding-Schutz). Ist das ein eigener Name des "
+                    "Dashboards, unter dashboard.allowed_hosts eintragen.",
+                    host[:200])
+            self._error(403, "Host-Name nicht erlaubt (dashboard.allowed_hosts)")
+            return False
+
+        def _read_body(self, limit: int = MAX_BODY_BYTES):
+            """Request-Body lesen. None, wenn bereits mit einem Fehler
+            geantwortet wurde (ungueltige oder zu grosse Laenge)."""
+            try:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                # rfile.read(-1) wuerde bis zum Verbindungsende blockieren.
+                self.close_connection = True
+                self._error(400, "Ungültige Content-Length")
+                return None
+            if length > limit:
+                # Den Body nicht lesen - die Verbindung ist danach unbrauchbar.
+                self.close_connection = True
+                self._error(413, f"Anfrage zu groß (maximal {limit // 1024} KiB)")
+                return None
+            return self.rfile.read(length)
+
         def _authed(self) -> bool:
             """Basic-Auth prüfen (Dashboard-username/password). True = ok; bei
             Fehlschlag wird 401 gesendet und False zurückgegeben."""
@@ -433,12 +594,16 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             self.end_headers()
             self.wfile.write(body)
 
-        def _body_json(self):
-            length = int(self.headers.get("Content-Length", 0) or 0)
-            return json.loads(self.rfile.read(length) or b"{}")
+        def _body_json(self, limit: int = MAX_BODY_BYTES):
+            """JSON-Body als Objekt; None, wenn _read_body bereits mit einem
+            Fehler geantwortet hat."""
+            raw = self._read_body(limit)
+            if raw is None:
+                return None
+            return json.loads(raw or b"{}")
 
         def do_POST(self):
-            if not self._authed():
+            if not self._host_ok() or not self._authed():
                 return
             if _cross_site_post(self.headers):
                 # CSRF: eine fremde Webseite im Browser eines Heimnetz-Geraets
@@ -449,7 +614,7 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             path = self.path.split("?")[0]
             route = _resolve_post_route(path, config)
             if route[0] == "error":
-                self.send_error(route[1], route[2])
+                self._error(route[1], route[2])
                 return
             if route[0] == "config":
                 from .config_editor import MAX_CONFIG_BYTES, save_document
@@ -508,35 +673,42 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             # ohne zu steuern/persistieren (rate-limitiert wie die Steuerung).
             if route[0] == "whatif":
                 if not control_limiter.allow(_time.monotonic()):
-                    self.send_error(429, "Zu viele Simulationen – bitte kurz warten")
+                    self._error(429, "Zu viele Simulationen – bitte kurz warten")
                     return
                 try:
-                    result = _main._run_whatif(self._body_json())
+                    payload = self._body_json()
+                    if payload is None:
+                        return
+                    result = _main._run_whatif(payload)
                 except ValueError as exc:
-                    self.send_error(409, f"Simulation nicht möglich: {exc}")
+                    self._error(409, f"Simulation nicht möglich: {exc}")
                     return
                 except Exception as exc:
-                    self.send_error(500, f"Simulationsfehler: {exc}")
+                    self._error(500, f"Simulationsfehler: {exc}")
                     return
                 self._reply({"status": "ok", "result": result})
                 return
             # Interaktive Steuerung (/api/control/<action>): Lasten, Modus, Akku.
             if route[0] == "control":
                 if not control_limiter.allow(_time.monotonic()):
-                    self.send_error(429, "Zu viele Steuerbefehle – bitte kurz warten")
+                    self._error(429, "Zu viele Steuerbefehle – bitte kurz warten")
                     return
                 action = route[1]
                 try:
                     payload = self._body_json()
+                    if payload is None:
+                        return
+                    if not isinstance(payload, dict):
+                        raise ValueError("JSON-Objekt erwartet")
                     result = _handle_control(action, payload)
                 except KeyError:
-                    self.send_error(404, f"Unbekannte Steuer-Aktion: {action}")
+                    self._error(404, f"Unbekannte Steuer-Aktion: {action}")
                     return
                 except ValueError as exc:
-                    self.send_error(400, f"Steuer-Fehler: {exc}")
+                    self._error(400, f"Steuer-Fehler: {exc}")
                     return
                 except Exception as exc:
-                    self.send_error(500, f"Steuer-Fehler: {exc}")
+                    self._error(500, f"Steuer-Fehler: {exc}")
                     return
                 labels = {
                     "recalc": "Manuelle Planneuberechnung angefordert",
@@ -555,15 +727,16 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             # Ingest-API: Live-/Historienwerte extern einspielen (ohne RSCP/Influx).
             kind = route[1]
             try:
-                length = int(self.headers.get("Content-Length", 0) or 0)
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                payload = self._body_json(MAX_INGEST_BYTES)
+                if payload is None:
+                    return
                 from .ingest import ingest as _do_ingest
                 msg = _do_ingest(config, kind, payload)
             except KeyError:
-                self.send_error(404, f"Unbekannter Ingest-Typ: {kind}")
+                self._error(404, f"Unbekannter Ingest-Typ: {kind}")
                 return
             except Exception as exc:
-                self.send_error(400, f"Ingest-Fehler: {exc}")
+                self._error(400, f"Ingest-Fehler: {exc}")
                 return
             body = json.dumps({"status": "ok", "kind": kind, "result": msg}).encode()
             self.send_response(200)
@@ -577,7 +750,7 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
                 with open(path, "rb") as fh:
                     body = fh.read()
             except OSError:
-                self.send_error(404, not_found)
+                self._error(404, not_found)
                 return
             self.send_response(200)
             self.send_header("Content-Type", content_type)
@@ -587,8 +760,26 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
             self.end_headers()
             self.wfile.write(body)
 
+        def do_HEAD(self):
+            """HEAD nur fuer die statisch ausgelieferten Dateien - und mit
+            demselben Schutz wie GET.
+
+            Die Basisklasse beantwortet HEAD selbst: ohne Anmeldung und ohne
+            die Erlaubnisliste. So verriet der Server Existenz, Groesse und
+            Aenderungszeit JEDER Datei im Arbeitsverzeichnis (config.yaml,
+            Historie, Sicherungen), auch bei gesetztem Passwort."""
+            if not self._host_ok() or not self._authed():
+                return
+            if self.path.split("?")[0] in ("/", "/index.html", "/dashboard",
+                                           "/dashboard.html"):
+                self.path = "/" + fname
+            if not static_asset_allowed(self.path, fname):
+                self.send_error(404, "Not Found")
+                return
+            return super().do_HEAD()
+
         def do_GET(self):
-            if not self._authed():
+            if not self._host_ok() or not self._authed():
                 return
             path = self.path.split("?")[0]
             # Routing + Gating (ohne IO) modulweit in _resolve_get_route -> dort
@@ -708,7 +899,7 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
                         snap = read_debug_snapshot(
                             config.e3dc_rscp.history_db_path, ts)
                         if not snap:
-                            self.send_error(404, "Kein Schnappschuss zu diesem Zeitpunkt")
+                            self._error(404, "Kein Schnappschuss zu diesem Zeitpunkt")
                             return
                         body = json.dumps(snap, ensure_ascii=False,
                                           default=str).encode("utf-8")
@@ -748,7 +939,9 @@ self.addEventListener("fetch",e=>{const u=new URL(e.request.url);if(u.origin!==l
         srv = http.server.ThreadingHTTPServer((config.dashboard.host, config.dashboard.port), handler)
     except OSError as exc:
         log.warning("Dashboard-Server konnte nicht starten (%s).", exc)
-        return
+        return None
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log.info("Dashboard-Server läuft: http://%s:%d/ (Datei: %s)",
              config.dashboard.host, config.dashboard.port, fname)
+    # Rueckgabe fuer Tests (shutdown/server_close); der Dienst braucht sie nicht.
+    return srv

@@ -857,3 +857,11 @@ dashboard:
   # Rate-Limit für /api/control/* (Steuerbefehle pro Minute, Sliding Window).
   # Schützt den realen Steuerpfad vor Befehlssturm; 0 = unbegrenzt.
   control_rate_limit_per_min: 60
+  # Zusätzliche Namen, unter denen das Dashboard angesprochen werden darf.
+  # IP-Adressen, einteilige Namen (raspberrypi) und lokale Endungen (.local,
+  # .fritz.box, .lan ...) gelten immer. Alles andere lehnt der Server als
+  # mögliches DNS-Rebinding ab - eine fremde Webseite könnte das Dashboard
+  # sonst über den Browser eines Heimnetz-Geräts ansprechen. Hier eintragen,
+  # wenn das Dashboard z.B. hinter einem Reverse-Proxy unter einem eigenen
+  # öffentlichen Namen läuft; "*" schaltet die Prüfung ab.
+  allowed_hosts: []
