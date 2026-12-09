@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -77,11 +78,15 @@ class ForecastArchiveTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "forecast.sqlite"
+            # Feste Testdaten vom August 2026: ohne eigene Aufbewahrung
+            # loeschte die Vorgabe (120 Tage) den Stand ab dem 03.12.2026
+            # sofort wieder - der zweite Aufruf fuegte ihn dann neu ein und
+            # der Test wurde rot. Die Aufbewahrung prueft der Test darunter.
             first = MODULE.archive_solution_forecast(
-                database, "eos_native", solution
+                database, "eos_native", solution, retention_days=100_000
             )
             second = MODULE.archive_solution_forecast(
-                database, "eos_native", solution
+                database, "eos_native", solution, retention_days=100_000
             )
 
             connection = sqlite3.connect(database)
@@ -106,6 +111,42 @@ class ForecastArchiveTest(unittest.TestCase):
         self.assertEqual(payload["grid_import_wh"], [100.0, 400.0])
         self.assertEqual(payload["grid_export_wh"], [300.0, 0.0])
         self.assertEqual(payload["soc_pct"], [55.0, 50.0])
+
+    def test_archive_drops_vintages_older_than_the_retention(self):
+        def solution(issued: datetime) -> dict:
+            slot = issued.replace(minute=0, second=0, microsecond=0).isoformat()
+            return {
+                "generated_at": issued.isoformat(),
+                "prediction": {"data": {slot: {
+                    "pvforecast_ac_energy_wh": 1.0,
+                    "loadforecast_energy_wh": 1.0,
+                    "elec_price_amt_kwh": 0.1,
+                }}},
+                "solution": {"data": {slot: {
+                    "grid_consumption_energy_wh": 1.0,
+                    "grid_feedin_energy_wh": 0.0,
+                    "battery1_soc_factor": 0.5,
+                }}},
+            }
+
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "forecast.sqlite"
+            MODULE.archive_solution_forecast(
+                database, "eos_native", solution(now - timedelta(days=10)),
+                retention_days=30,
+            )
+            MODULE.archive_solution_forecast(
+                database, "eos_native", solution(now - timedelta(days=1)),
+                retention_days=5,
+            )
+            connection = sqlite3.connect(database)
+            count = connection.execute(
+                "SELECT COUNT(*) FROM forecast_snapshots"
+            ).fetchone()[0]
+            connection.close()
+
+        self.assertEqual(count, 1)
 
     def test_timeout_still_restores_disabled_mode(self):
         calls = []
