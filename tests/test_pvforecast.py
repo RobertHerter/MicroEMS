@@ -348,3 +348,38 @@ def test_fix_moves_the_yield_about_an_hour_earlier():
         pvlib.solarposition.get_solarposition = original
 
     assert 0.5 < alt - neu < 1.5, (alt, neu)
+
+
+# ---- Pruefung vom 09.12.2026: fehlende Direkt-/Diffusstrahlung ------------ #
+def _ertrag(out, name="pvmodel:S"):
+    return sum(v[0] for v in out[name].values())
+
+
+def test_model_without_direct_and_diffuse_radiation_is_dropped():
+    """Fehlende DNI/DHI wurden zu 0 W/m2: aus 56,8 kWh wurden 1,3 kWh - ein
+    Mitglied, das gueltig aussah und das Ensemble nach unten zog. Ein Modell
+    ohne diese Felder liefert keine Prognose (und faellt aus dem Ensemble)."""
+    cfg = _cfg([PvArray("S", 10.0, 30, 180)])
+    maps = _maps()
+    maps["direct_normal_irradiance"] = {}
+    maps["diffuse_radiation"] = {}
+    assert pvforecast.compute(cfg, maps) == {}
+
+
+def test_model_with_a_hole_in_daylight_radiation_is_dropped():
+    cfg = _cfg([PvArray("S", 10.0, 30, 180)])
+    maps = _maps()
+    mittag = UTC_DAY[11].isoformat()
+    del maps["diffuse_radiation"][mittag]
+    assert pvforecast.compute(cfg, maps) == {}
+
+
+def test_missing_radiation_at_night_does_not_drop_the_model():
+    cfg = _cfg([PvArray("S", 10.0, 30, 180)])
+    voll = _ertrag(pvforecast.compute(cfg, _maps()))
+    maps = _maps()
+    for ts, ghi in list(maps["shortwave_radiation"].items()):
+        if ghi <= 1.0:
+            maps["direct_normal_irradiance"].pop(ts, None)
+            maps["diffuse_radiation"].pop(ts, None)
+    assert _ertrag(pvforecast.compute(cfg, maps)) == pytest.approx(voll, rel=5e-3)

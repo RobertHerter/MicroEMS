@@ -130,8 +130,19 @@ def compute(config, maps: dict) -> dict:
                          index=idx, dtype="float64")
 
     ghi = series("shortwave_radiation").fillna(0.0).clip(lower=0.0)
-    dni = series("direct_normal_irradiance").fillna(0.0).clip(lower=0.0)
-    dhi = series("diffuse_radiation").fillna(0.0).clip(lower=0.0)
+    dni_roh = series("direct_normal_irradiance")
+    dhi_roh = series("diffuse_radiation")
+    # Fehlen Direkt- oder Diffusstrahlung bei Tageslicht, gibt es fuer dieses
+    # Wettermodell KEINE Prognose. Mit 0 W/m2 aufgefuellt kam ein fast leerer
+    # Tag heraus (1,3 statt 56,8 kWh), der gueltig aussah, archiviert wurde und
+    # das Ensemble nach unten zog. Nachts (GHI ~ 0) sind Luecken harmlos.
+    luecken = int(((ghi > 1.0) & (dni_roh.isna() | dhi_roh.isna())).sum())
+    if luecken:
+        log.warning("PV-Modell: %d Tagesstunden ohne Direkt-/Diffusstrahlung "
+                    "- Wettermodell wird fuer diesen Lauf verworfen.", luecken)
+        return {}
+    dni = dni_roh.fillna(0.0).clip(lower=0.0)
+    dhi = dhi_roh.fillna(0.0).clip(lower=0.0)
 
     # Open-Meteo stempelt die Strahlung auf das Intervall-ENDE: der Wert um
     # 10:00 ist das Mittel 09:00-10:00 ("preceding hour mean", Doku der

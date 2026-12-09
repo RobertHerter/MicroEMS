@@ -21,6 +21,8 @@ from datetime import timedelta
 
 import pandas as pd
 
+from ems.time_utils import floor_time
+
 from ems.config import load_config
 from ems.local_history import count, write_house_load
 from ems.rscp import E3DCLink
@@ -49,8 +51,9 @@ def main() -> int:
     tz = config.general.timezone
     # Das jüngste E3DC-DB-Fenster ist kurz nach Slotende noch nicht final und
     # kann eine negative, später zu 0 gekappte Zwischenbilanz liefern.
-    now = (pd.Timestamp.now(tz=tz) - pd.Timedelta(
-        minutes=config.e3dc_rscp.history_settle_minutes)).floor("15min")
+    # floor_time statt .floor(): zeitumstellungsfest (doppelte Stunde).
+    now = floor_time(pd.Timestamp.now(tz=tz) - pd.Timedelta(
+        minutes=config.e3dc_rscp.history_settle_minutes), "15min")
     start = now - timedelta(days=days)
     db = config.e3dc_rscp.history_db_path
     print(f"Backfill 15-min-Hauslast {start.date()} .. {now.date()} "

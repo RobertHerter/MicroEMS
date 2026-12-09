@@ -20,6 +20,8 @@ from datetime import timedelta
 import numpy as np
 import pandas as pd
 
+from ems.time_utils import floor_time
+
 from ems.config import load_config
 from ems.influx import InfluxRepository
 from ems.local_history import write_pv_actual
@@ -34,7 +36,9 @@ def _fenster(now: pd.Timestamp, days: int, slot_minutes: int):
     bekaemen ein Mittel ueber nur einen Teil ihrer Messwerte. Das Ende ist der
     Beginn des LAUFENDEN Slots - der ist noch nicht fertig gemessen.
     """
-    ende = pd.Timestamp(now).floor(f"{int(slot_minutes)}min")
+    # floor_time: .floor() wirft auf lokaler Zeit in der doppelten Stunde
+    # der Herbst-Umstellung ("Cannot infer dst time").
+    ende = floor_time(pd.Timestamp(now), f"{int(slot_minutes)}min")
     return ende - timedelta(days=days), ende
 
 

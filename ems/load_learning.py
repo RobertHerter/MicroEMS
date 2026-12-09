@@ -89,6 +89,17 @@ def detect_runs(power: pd.Series,
     if power is None or power.empty:
         return []
     series = power.dropna().sort_index()
+    # Auf ein lueckenloses Zeitraster bringen: die Rueckmeldung enthaelt nur
+    # Slots MIT Zeilen. Ohne das laegen zwei Laeufe mit einer Funkstille
+    # dazwischen direkt hintereinander und verschmoelzen - MAX_GAP_SLOTS
+    # zaehlte Zeilen statt Zeit. Fehlende Slots zaehlen als Pause (0 W).
+    if len(series) > 1 and isinstance(series.index, pd.DatetimeIndex):
+        series = series[~series.index.duplicated(keep="last")]
+        schritte = series.index.to_series().diff().dropna()
+        schritt = schritte[schritte > pd.Timedelta(0)].min()
+        if pd.notna(schritt):
+            series = series.reindex(pd.date_range(
+                series.index[0], series.index[-1], freq=schritt)).fillna(0.0)
     values = series.to_numpy(dtype="float64")
     on = values > threshold_w
     runs: List[Run] = []

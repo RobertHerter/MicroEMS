@@ -31,6 +31,8 @@ from datetime import timedelta
 
 import pandas as pd
 
+from ems.time_utils import floor_time
+
 from ems.config import load_config
 from ems.influx import InfluxRepository
 from ems.local_history import (read_actual_signal, read_savings_baseline_soc,
@@ -223,8 +225,9 @@ def main() -> int:
         return 2
 
     tz = config.general.timezone
-    now = (pd.Timestamp.now(tz=tz) - pd.Timedelta(
-        minutes=config.e3dc_rscp.history_settle_minutes)).floor("15min")
+    # floor_time statt .floor(): zeitumstellungsfest (doppelte Stunde).
+    now = floor_time(pd.Timestamp.now(tz=tz) - pd.Timedelta(
+        minutes=config.e3dc_rscp.history_settle_minutes), "15min")
     start = now - timedelta(days=args.days)
     print(f"Lese Zählerwerte {start.strftime('%d.%m. %H:%M')} .. "
           f"{now.strftime('%d.%m. %H:%M')}  (~{args.days*96} RSCP-Abrufe) …",

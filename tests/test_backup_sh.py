@@ -207,3 +207,38 @@ def test_db_backup_falls_back_to_python_without_sqlite3_cli(tmp_path):
     assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert con.execute("SELECT COUNT(*) FROM live_samples").fetchone()[0] == 8000
     con.close()
+
+
+def test_backup_prunes_and_continues_with_space_in_target_path(tmp_path):
+    """`ls | xargs rm` zerlegte ein Ziel mit Leerzeichen (".../nas mount/ems")
+    in Bruchstuecke: rm scheiterte, und unter `set -e` endete das Skript dort -
+    alte Archive blieben fuer immer liegen, die DB-Sicherung lief nie."""
+    src = _quelle(tmp_path)
+    dest = tmp_path / "nas mount" / "ems"
+    dest.mkdir(parents=True)
+    for i in range(10):
+        alt = dest / f"ems-config-2026010{i}-000000.tar.gz"
+        alt.write_text("alt")
+        os.utime(alt, (1_700_000_000 + i, 1_700_000_000 + i))
+    for i in range(3):
+        alt = dest / f"ems-history-2026010{i}-000000.sqlite"
+        alt.write_text("alt")
+        os.utime(alt, (1_700_000_000 + i, 1_700_000_000 + i))
+    res = _lauf(src, dest, EMS_BACKUP_DB="1")
+    assert res.returncode == 0, res.stderr
+    assert len(list(dest.glob("ems-config-*.tar.gz"))) == 8
+    assert len(list(dest.glob("ems-history-*.sqlite"))) == 2
+    assert not (dest / "ems-history-20260100-000000.sqlite").exists()
+
+
+def test_backup_files_are_never_world_readable(tmp_path):
+    """Archiv und DB-Kopie entstanden mit der Standard-umask und wurden erst
+    DANACH auf 600 gesetzt - bei der DB-Kopie waren Zugangsdaten und Historie
+    den ganzen VACUUM-Lauf ueber fuer andere lokale Nutzer lesbar."""
+    assert "umask 077" in _SKRIPT.read_text("utf-8")
+    src = _quelle(tmp_path)
+    dest = tmp_path / "ziel"
+    res = _lauf(src, dest, EMS_BACKUP_DB="1")
+    assert res.returncode == 0, res.stderr
+    for datei in list(dest.glob("ems-config-*")) + list(dest.glob("ems-history-*")):
+        assert datei.stat().st_mode & 0o077 == 0, datei

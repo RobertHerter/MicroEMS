@@ -55,3 +55,41 @@ def test_history_archive_keeps_both_repeated_issue_slots(tmp_path):
     assert len(result) == 2
     assert list(result["house_load_w"]) == [500.0, 900.0]
     assert result.index[1] - result.index[0] == pd.Timedelta(hours=1)
+
+
+# ---- Skripte neben dem Dienst (Pruefung vom 09.12.2026) ------------------ #
+def test_import_window_survives_the_repeated_hour():
+    """.floor() auf einem lokalen Zeitstempel wirft in der doppelten Stunde
+    der Herbst-Umstellung ("Cannot infer dst time") - auch auf einem schon
+    ausgerichteten Wert. Der Dienst nutzt deshalb time_utils.floor_time."""
+    import pandas as pd
+    import pv_actual_import
+    for fold in (0, 1):
+        jetzt = pd.Timestamp("2026-10-25 02:37:10").tz_localize(
+            "Europe/Berlin", ambiguous=bool(1 - fold))
+        start, ende = pv_actual_import._fenster(jetzt, 2, 15)
+        assert ende.minute == 30 and ende <= jetzt
+        assert ende.utcoffset() == jetzt.utcoffset()
+
+
+def test_scripts_do_not_round_local_time_with_pandas_floor():
+    import pathlib
+    import re
+    wurzel = pathlib.Path(__file__).resolve().parents[1]
+    verdacht = []
+    for name in ("savings_check.py", "rscp_import.py", "pv_actual_import.py",
+                 "kalibrierung.py"):
+        for nr, zeile in enumerate((wurzel / name).read_text("utf-8").splitlines(), 1):
+            if re.search(r"\)\.(floor|ceil)\(", zeile) and 'tz_convert("UTC")' not in zeile:
+                verdacht.append(f"{name}:{nr}")
+    assert not verdacht, verdacht
+
+
+def test_load_accuracy_steps_by_calendar_day_across_dst():
+    """24-h-Schritte landeten nach einer Zeitumstellung im Fenster auf 23:00
+    bzw. 01:00 - alle folgenden "Tage" waren eine Stunde verschoben."""
+    import inspect
+    from ems import observability
+    quelle = inspect.getsource(observability._load_accuracy)
+    assert "pd.Timedelta(days=1)" not in quelle
+    assert "DateOffset(days=1)" in quelle

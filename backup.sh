@@ -26,6 +26,22 @@ set -euo pipefail
 SRC="${EMS_SRC:-/opt/ems}"
 DEST="${1:-${EMS_BACKUP_DIR:-$SRC/backup}}"
 mkdir -p "$DEST"
+# Ab hier entsteht alles nur fuer den Eigentuemer lesbar: das Archiv enthaelt
+# Zugangsdaten, die DB-Kopie die ganze Historie. Ein chmod NACH dem Schreiben
+# liesse beides so lange offen, wie tar bzw. VACUUM laufen.
+umask 077
+
+# Aeltere Sicherungen loeschen: nur die neuesten $2 Dateien des Musters $1
+# bleiben. Zeilenweise statt `xargs rm`: xargs zerlegt Pfade an Leerzeichen
+# (".../nas mount/ems"), rm scheiterte, und unter `set -e` endete das Skript -
+# es wurde nie mehr aufgeraeumt und die DB-Sicherung lief nicht mehr.
+nur_neueste() {
+    local muster="$1" behalten="$2" alt
+    ls -1t "$DEST"/$muster 2>/dev/null | tail -n +"$((behalten + 1))" |
+        while IFS= read -r alt; do
+            rm -- "$alt"
+        done
+}
 
 DIRS=("$SRC")
 if [ -n "${EMS_SRC_EXTRA:-}" ]; then
@@ -58,7 +74,7 @@ chmod 600 "$OUT"
 echo "Gesichert: $OUT (${FILES[*]})"
 
 # Nur die letzten 8 Sicherungen behalten
-ls -1t "$DEST"/ems-config-*.tar.gz 2>/dev/null | tail -n +9 | xargs -r rm --
+nur_neueste 'ems-config-*.tar.gz' 8
 
 # Optional: Historie. Schlaegt dieser Schritt fehl, endet das Skript mit
 # Fehler (die Config-Sicherung oben ist dann bereits geschrieben).
@@ -120,5 +136,5 @@ con.close()' "$DB" "$TMP"
     mv -- "$TMP" "$DBOUT"
     echo "Gesichert: $DBOUT"
     # Nur die letzten 2 Historien-Sicherungen behalten
-    ls -1t "$DEST"/ems-history-*.sqlite 2>/dev/null | tail -n +3 | xargs -r rm --
+    nur_neueste 'ems-history-*.sqlite' 2
 fi
