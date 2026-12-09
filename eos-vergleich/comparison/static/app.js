@@ -338,7 +338,12 @@ function renderQuality() {
   });
   if (!(quality.days || []).length) {
     const row = element("tr");
-    row.append(element("td", { colspan: "4", class: "quality-empty" }, "Noch kein abgeschlossener Tag mit Mitternachtsfahrplan und vollständigen Bezugs-/SOC-Istwerten."));
+    // Ein Lesefehler sieht sonst aus wie "noch keine Daten"; der Hinweis unten
+    // am Bildschirm verschwindet nach sechs Sekunden.
+    const problems = quality.errors || [];
+    row.append(element("td", { colspan: "4", class: "quality-empty" }, problems.length
+      ? `Auswertung nicht möglich: ${problems.join(" · ")}`
+      : "Noch kein abgeschlossener Tag mit Mitternachtsfahrplan und vollständigen Bezugs-/SOC-Istwerten."));
     daysBody.append(row);
   }
   $("#quality-window").textContent = `${quality.commonDays} gemeinsame Tage · ${quality.lookbackDays} Tage Fenster`;

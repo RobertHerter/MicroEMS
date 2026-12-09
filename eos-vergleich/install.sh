@@ -15,8 +15,12 @@ SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 EOS_DIR=${EOS_DIR:-/opt/eos}
 [ -d "$EOS_DIR" ] || { echo "EOS-Verzeichnis $EOS_DIR fehlt" >&2; exit 1; }
 
+# comparison/snapshots steht als ReadWritePaths in der Leitstand-Unit: fehlt
+# das Verzeichnis, bricht systemd mit 226/NAMESPACE ab, bevor server.py es
+# selbst anlegen kann. Vorhandene Snapshots bleiben unberuehrt.
 mkdir -p "$EOS_DIR/scripts" "$EOS_DIR/tests" \
-         "$EOS_DIR/comparison/static" "$EOS_DIR/comparison/tests"
+         "$EOS_DIR/comparison/static" "$EOS_DIR/comparison/tests" \
+         "$EOS_DIR/comparison/snapshots"
 cp "$SRC"/scripts/*.py "$EOS_DIR/scripts/"
 cp "$SRC"/tests/*.py "$EOS_DIR/tests/"
 cp "$SRC"/compose.local.yaml "$SRC"/compose.native.yaml "$EOS_DIR/"
