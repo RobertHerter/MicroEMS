@@ -237,6 +237,10 @@ cp config.example.yaml config.yaml     # anpassen – siehe „Konfiguration"
 python -m ems.main --config config.yaml --log-level INFO
 ```
 
+Läuft auf derselben Historie bereits der Dauerbetrieb (`--loop`), rechnet ein
+solcher Einzellauf nur und steuert den E3DC nicht – sonst gäbe er beim Beenden
+die Limits des Dienstes frei.
+
 > PuLP bringt einen CBC-Solver mit; das System-Paket `coinor-cbc` ist optional als
 > robuste Alternative. Für `optimization.solver: highs` zusätzlich `highspy`.
 
@@ -571,11 +575,14 @@ Eingehende Kommandos (an das EMS):
 
 ```
 ems/cmd/recalc              sofortige Neuberechnung (Payload egal)
-ems/cmd/car_boost           "1"/"0": Auto sofort mit Max-Leistung laden bis Ziel-SoC
+ems/cmd/car_boost           "1"/"0": Auto sofort mit Max-Leistung laden bis Ziel-SoC,
+                            längstens mqtt.car_boost_max_hours (Standard 12 h)
 ems/cmd/car_departure_time  "HH:MM" | "default" | "off"/"urlaub" (kein Ziel-SoC erzwingen)
 ems/cmd/car_target_soc      Ziel-SoC in % (1..100) | "default"
-ems/cmd/min_soc             Haus-Akku Minimum-SoC in % | "default"
-ems/cmd/max_soc             Haus-Akku Maximum-SoC in % | "default"
+ems/cmd/min_soc             Haus-Akku Minimum-SoC in %, höchstens
+                            mqtt.min_soc_command_max_percent (Standard 80) | "default"
+ems/cmd/max_soc             Haus-Akku Maximum-SoC in %, mindestens
+                            mqtt.max_soc_command_min_percent (Standard 20) | "default"
 ems/cmd/load/<name>         steuerbare Last aktivieren/deaktivieren | "default"
 ```
 

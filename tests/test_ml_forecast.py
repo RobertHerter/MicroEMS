@@ -146,6 +146,40 @@ def test_changed_recency_half_life_retrains_instead_of_reusing_the_cache():
         monkeypatch.undo()
 
 
+def test_ml_cache_keeps_the_model_that_is_still_in_use(monkeypatch):
+    """Ein Modell, das in jedem Zyklus gebraucht wird, darf nicht aus dem
+    Zwischenspeicher fallen, nur weil daneben laufend neue entstehen.
+
+    Im Betrieb liest der ML-Kandidat jeden Zyklus das Tagesmodell (feste
+    Historie), waehrend die Intraday-Korrektur jeden Zyklus ein Modell zu einer
+    um einen Slot gewachsenen Historie anlegt. Mit vier Plaetzen und Abraeumen
+    nach EINFUEGE-Reihenfolge flog das Tagesmodell alle fuenf Zyklen heraus und
+    wurde im Zyklus, vor dem Solver, neu trainiert.
+    """
+    import sklearn.ensemble
+    real = sklearn.ensemble.HistGradientBoostingRegressor
+    fits = {"n": 0}
+
+    class Counting(real):
+        def fit(self, *a, **k):
+            fits["n"] += 1
+            return super().fit(*a, **k)
+
+    monkeypatch.setattr(sklearn.ensemble, "HistGradientBoostingRegressor", Counting)
+    fc_mod._ML_CACHE.clear()
+    cfg, hist = _ml_config(), _history(30)
+    tagesmodell = hist.iloc[:-96]
+    LoadForecaster(cfg).forecast(tagesmodell, START, 96)
+    for zyklus in range(1, 7):
+        # Intraday: jedes Mal eine andere (gewachsene) Historie
+        LoadForecaster(cfg).forecast(hist.iloc[:-96 + zyklus], START, 12)
+        LoadForecaster(cfg).forecast(tagesmodell, START, 96)
+    assert fits["n"] == 7, (
+        f"{fits['n']} Trainingslaeufe statt 7 (1 Tagesmodell + 6 Intraday): "
+        "das Tagesmodell wurde verdraengt und neu trainiert")
+    assert len(fc_mod._ML_CACHE) <= 4
+
+
 def test_similar_days_unaffected():
     """Default-Methode bleibt unverändert nutzbar."""
     cfg = make_config()          # method default 'similar_days'

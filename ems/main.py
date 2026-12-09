@@ -833,6 +833,58 @@ def _next_cycle_mark(now: float, interval: float, offset: float,
     return mark
 
 
+# Sperrdatei des Dauerbetriebs; die offene Datei haelt die Sperre, solange der
+# Prozess lebt (auch nach SIGKILL gibt der Kernel sie frei).
+_service_lock = None
+
+
+def _service_lock_path(config) -> str:
+    return os.path.join(
+        os.path.dirname(os.path.abspath(config.e3dc_rscp.history_db_path)),
+        ".ems-dienst.lock")
+
+
+def _acquire_service_lock(config):
+    """Dauerbetrieb: Sperre nehmen, an der ein Einzellauf den Dienst erkennt.
+    Rueckgabe: die offene Datei (offen lassen!) oder None."""
+    pfad = _service_lock_path(config)
+    try:
+        import fcntl
+        fh = open(pfad, "a+")
+    except (ImportError, OSError) as exc:
+        log.warning("Dienst-Sperre %s nicht anlegbar (%s) - ein Einzellauf "
+                    "erkennt den Dienst nicht.", pfad, exc)
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        log.warning("Dienst-Sperre %s ist schon vergeben - läuft ein zweiter "
+                    "EMS-Dienst auf derselben Historie?", pfad)
+        return None
+    return fh
+
+
+def _service_running(config) -> bool:
+    """Haelt ein anderer Prozess die Dienst-Sperre? Legt die Datei NICHT an:
+    ein als root gestarteter Einzellauf erzeugte sie sonst mit Rechten, mit
+    denen der Dienst sie nicht mehr oeffnen koennte."""
+    try:
+        import fcntl
+        fh = open(_service_lock_path(config), "r")
+    except (ImportError, OSError):
+        return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    finally:
+        fh.close()
+
+
 def _startup_control(config, e3dc, publisher) -> None:
     """Steuerzustand beim Dienststart herstellen.
 
@@ -850,6 +902,16 @@ def _startup_control(config, e3dc, publisher) -> None:
     if e3dc is None or not config.e3dc_rscp.control_enabled:
         return
     angewandt = False
+    # ZUERST: eine PV-Grenze des Vorgaengers uebernehmen. Sonst merkte sich
+    # schon der Abregelbefehl des Sofort-Reapply den liegengebliebenen Wert
+    # als Normalwert.
+    abregelung_rest = False
+    try:
+        abregelung_rest = bool(
+            (e3dc.adopt_stale_curtailment() or {}).get("found"))
+    except Exception as exc:  # pragma: no cover
+        log.warning("Prüfung auf eine liegengebliebene PV-Abregelung "
+                    "fehlgeschlagen (%s).", exc)
     try:
         from .local_history import read_last_control
         ts, cmd = read_last_control(config.e3dc_rscp.history_db_path,
@@ -878,6 +940,14 @@ def _startup_control(config, e3dc, publisher) -> None:
         except Exception as exc:  # pragma: no cover
             log.warning("Prüfung auf Limits des Vorgängers fehlgeschlagen "
                         "(%s).", exc)
+        if abregelung_rest:
+            # Kein frischer Befehl: die uebernommene PV-Grenze gleich loesen,
+            # nicht erst mit dem ersten Zyklus.
+            try:
+                e3dc.apply_pv_curtailment({"pv_w": 0.0, "pv_curtail_w": 0.0})
+            except Exception as exc:  # pragma: no cover
+                log.warning("Liegengebliebene PV-Abregelung nicht aufgehoben "
+                            "(%s).", exc)
 
 
 def _apply_curtailment_and_control(e3dc, cmd) -> dict:
@@ -3405,8 +3475,21 @@ def main() -> None:
     config = load_config(args.config)
 
     if not args.loop:
+        rc = config.e3dc_rscp
+        if ((rc.control_enabled or rc.curtailment_control_enabled)
+                and _service_running(config)):
+            # Der Einzellauf wandte den Plan am E3DC an, und sein close() gab
+            # danach die Limits des Dienstes frei - der hielt sie weiter fuer
+            # aktiv.
+            log.warning("Der EMS-Dienst läuft bereits – dieser Einzellauf "
+                        "rechnet nur und steuert den E3DC nicht.")
+            rc.control_enabled = False
+            rc.curtailment_control_enabled = False
         run_once(config)
         return
+
+    global _service_lock
+    _service_lock = _acquire_service_lock(config)
 
     global _price_model_async
     _price_model_async = True

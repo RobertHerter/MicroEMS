@@ -60,6 +60,9 @@ class _Geraet:
         self.freigabe += 1
         return {"found": False, "released": False}
 
+    def adopt_stale_curtailment(self):
+        return {"found": False}
+
     def apply_pv_curtailment(self, cmd):
         return {"ok": None, "state": "not_required"}
 
@@ -114,3 +117,27 @@ def test_start_ohne_steuerung_fasst_das_geraet_nicht_an(tmp_path):
 def test_groeberes_raster_als_der_slot_bleibt_unveraendert():
     # Zyklus nur alle 30 min bei 15-min-Slots: das ist so eingestellt.
     assert _m._next_cycle_mark(T0 + 25, 1800.0, 10.0, T0, S) == T0 + 1810
+
+
+def test_start_uebernimmt_eine_liegengebliebene_abregelung_zuerst(tmp_path, monkeypatch):
+    """Vor dem Sofort-Reapply: sonst merkte sich der erste Abregelbefehl den
+    liegengebliebenen Wert als Normalwert."""
+    cfg = _cfg(tmp_path)
+    folge = []
+
+    class _G(_Geraet):
+        def adopt_stale_curtailment(self):
+            folge.append("merker")
+            return {"found": False}
+
+        def apply_pv_curtailment(self, cmd):
+            folge.append("abregelung")
+            return super().apply_pv_curtailment(cmd)
+
+    frisch = pd.Timestamp.now(tz=cfg.general.timezone) - pd.Timedelta(minutes=5)
+    monkeypatch.setattr("ems.local_history.read_last_control",
+                        lambda db, tz: (frisch, {"batt_discharge_limit_w": 0.0}))
+    monkeypatch.setattr(_m, "_store_control_status", lambda *a, **k: None)
+    monkeypatch.setattr(_m, "_publish_control_alarm", lambda *a, **k: None)
+    _m._startup_control(cfg, _G(), None)
+    assert folge[0] == "merker" and "abregelung" in folge

@@ -706,3 +706,52 @@ def test_concurrent_publishers_open_only_one_connection():
     for f in faeden:
         f.join()
     assert len(verbindungen) == 1
+
+
+# ---- Offene Punkte vom 09.12.2026: Grenzen der Befehle -------------------- #
+def test_min_soc_command_above_the_allowed_reserve_is_rejected():
+    """ems/cmd/min_soc nahm 0..100 an. 99 % erzwingt Halten oder Netzladen bis
+    99 % - und die Nachricht bleibt im Broker gespeichert (retained)."""
+    cfg, pub = _pub()
+    assert cfg.mqtt.min_soc_command_max_percent == 80.0
+    pub._on_message(None, None, Msg("ems/cmd/min_soc", "99"))
+    assert pub.min_soc_override is None
+    pub._on_message(None, None, Msg("ems/cmd/min_soc", "80"))
+    assert pub.min_soc_override == 80.0
+
+
+def test_max_soc_command_below_the_allowed_floor_is_rejected():
+    """max_soc nahe 0 macht den Plan unloesbar - die Steuerung setzt dann aus."""
+    cfg, pub = _pub()
+    assert cfg.mqtt.max_soc_command_min_percent == 20.0
+    pub._on_message(None, None, Msg("ems/cmd/max_soc", "5"))
+    assert pub.max_soc_override is None
+    pub._on_message(None, None, Msg("ems/cmd/max_soc", "20"))
+    assert pub.max_soc_override == 20.0
+
+
+def test_soc_command_limits_are_configurable():
+    cfg, pub = _pub()
+    cfg.mqtt.min_soc_command_max_percent = 100.0
+    pub._on_message(None, None, Msg("ems/cmd/min_soc", "95"))
+    assert pub.min_soc_override == 95.0
+
+
+def test_car_boost_ends_by_itself_after_the_time_limit():
+    """car_boost lief ohne Zeitgrenze, bis der GEPLANTE Auto-SoC das Ziel
+    erreichte - bei falschem SoC also beliebig lange."""
+    cfg, pub = _pub()
+    assert cfg.mqtt.car_boost_max_hours == 12.0
+    pub._on_message(None, None, Msg("ems/cmd/car_boost", "1"))
+    assert pub._car_boost_active() is True
+    pub._car_boost_since -= 12 * 3600 + 1
+    assert pub._car_boost_active() is False
+    assert pub.car_boost is False
+
+
+def test_car_boost_without_limit_when_configured_zero():
+    cfg, pub = _pub()
+    cfg.mqtt.car_boost_max_hours = 0.0
+    pub._on_message(None, None, Msg("ems/cmd/car_boost", "1"))
+    pub._car_boost_since -= 100 * 3600
+    assert pub._car_boost_active() is True

@@ -451,3 +451,108 @@ def test_analyse_lernt_nach_einem_profilwechsel_sofort_neu(monkeypatch):
         load_models._STATUS.clear()
         load_models._STATUS.update(status)
     assert gesehen == [{0: 1.0}, {0: 0.9}]
+
+
+# --- ML-Kandidat ueber den taeglichen Stichzeitwechsel -------------------- #
+
+def _ml_zyklus(cfg, verlauf, jetzt):
+    """Ein Zyklus wie in run_once: Kandidaten rechnen, danach (hinter dem
+    Solver) das wartende Schattenmodell trainieren. Die Historie reicht wie im
+    Betrieb nur bis 75 Minuten vor ``jetzt`` (history_settle_minutes)."""
+    import threading
+
+    historie = verlauf[verlauf.index <= jetzt - pd.Timedelta(minutes=75)]
+    kandidaten = load_models.candidate_forecasts(
+        LoadForecaster(cfg), historie, jetzt, 96)
+    load_models.start_pending_ml_training()
+    for thread in threading.enumerate():
+        if thread.name == "ems-load-ml-shadow":
+            thread.join()
+    return kandidaten
+
+
+@pytest.fixture
+def ml_schatten(monkeypatch):
+    """Sauberer Schattenmodell-Zustand und ein Zaehler der Trainingslaeufe je
+    Thread."""
+    import threading
+
+    import sklearn.ensemble
+
+    from ems import forecast as fc_mod
+
+    echt = sklearn.ensemble.HistGradientBoostingRegressor
+    laeufe = []
+
+    class Zaehlend(echt):
+        def fit(self, *args, **kwargs):
+            laeufe.append(threading.current_thread().name)
+            return super().fit(*args, **kwargs)
+
+    monkeypatch.setattr(sklearn.ensemble, "HistGradientBoostingRegressor",
+                        Zaehlend)
+
+    def leeren():
+        fc_mod._ML_CACHE.clear()
+        load_models._ML_PENDING.clear()
+        load_models._ML_TRAINING.clear()
+        load_models._ML_READY.clear()
+        getattr(load_models, "_ML_LAST", {}).clear()
+
+    leeren()
+    cfg = make_config()
+    cfg.forecast.method = "ml"
+    cfg.forecast.weight_same_temp = 0.0
+    cfg.forecast.half_life_days = 0.0
+    cfg.forecast.load_ensemble_enabled = True
+    cfg.forecast.load_ensemble_ml_lookback_days = 30
+    cfg.calibration.enabled = False
+    index = pd.date_range("2026-10-20 00:00", "2026-12-04 00:00", freq="15min",
+                          tz="UTC", inclusive="left").tz_convert(TZ)
+    stunde = index.hour
+    verlauf = pd.Series(
+        np.where((stunde >= 8) & (stunde < 20), 800.0, 200.0), index=index)
+    yield cfg, verlauf, laeufe
+    leeren()
+
+
+@pytest.mark.slow
+def test_ml_kandidat_bleibt_ueber_den_stichzeitwechsel_verfuegbar(ml_schatten):
+    """Der ML-Kandidat darf nachts nicht fuer fuenf Zyklen verschwinden.
+
+    Mit jedem Zyklus nach der taeglichen Stichzeit (00:00 UTC) kommt noch ein
+    Slot von davor in die Historie (history_settle_minutes), der
+    Bereitschaftsschluessel wechselt also fuenfmal. Bis das Modell zur neuen
+    Datenbasis fertig ist, rechnet das zuletzt fertige weiter. Im Archiv
+    28.07.-09.12.2026 fehlte der Kandidat in 134 von 135 Naechten genau fuenf
+    Staende lang (01:00-02:00 MEZ, im Sommer 00:00-01:00 MESZ); ``combine``
+    lieferte dort reines similar_days, obwohl ``forecast.method`` "ml" ist.
+    """
+    cfg, verlauf, laeufe = ml_schatten
+    vortag = pd.Timestamp("2026-12-02 12:00", tz="UTC").tz_convert(TZ)
+    # Kaltstart: der erste Zyklus hat noch kein Modell, der zweite schon.
+    assert "ml" not in _ml_zyklus(cfg, verlauf, vortag)
+    assert "ml" in _ml_zyklus(cfg, verlauf, vortag + pd.Timedelta(minutes=15))
+    fehlend = []
+    stichzeit = pd.Timestamp("2026-12-03 00:00", tz="UTC").tz_convert(TZ)
+    for schritt in range(-1, 7):            # 23:45 bis 01:30 UTC
+        jetzt = stichzeit + pd.Timedelta(minutes=15 * schritt)
+        if "ml" not in _ml_zyklus(cfg, verlauf, jetzt):
+            fehlend.append(jetzt.tz_convert("UTC").strftime("%H:%M"))
+    assert fehlend == [], f"ML-Kandidat fehlt in den Zyklen {fehlend} UTC"
+    # Trainiert wird weiterhin nur hinter dem Solver, nie im Zyklus selbst.
+    assert "MainThread" not in laeufe, laeufe
+
+
+@pytest.mark.slow
+def test_ml_kandidat_nutzt_kein_veraltetes_modell(ml_schatten):
+    """Weiterverwendet wird nur ein Modell, dessen Historie den 7-Tage-Lag des
+    Horizonts noch traegt: nach mehreren Tagen ohne fertiges Training faellt
+    der Kandidat wie bisher aus, statt mit leerem Lag zu rechnen."""
+    cfg, verlauf, _ = ml_schatten
+    start = pd.Timestamp("2026-11-25 12:00", tz="UTC").tz_convert(TZ)
+    _ml_zyklus(cfg, verlauf, start)
+    assert "ml" in _ml_zyklus(cfg, verlauf, start + pd.Timedelta(minutes=15))
+    spaeter = start + pd.Timedelta(days=7)
+    assert "ml" not in _ml_zyklus(cfg, verlauf, spaeter)
+    assert "ml" in _ml_zyklus(cfg, verlauf, spaeter + pd.Timedelta(minutes=15))

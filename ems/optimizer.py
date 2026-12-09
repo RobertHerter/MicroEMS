@@ -1040,9 +1040,15 @@ class Optimizer:
         car_max = veh.max_charge_w if use_car else 0.0
         # max. gleichzeitige Leistung der steuerbaren Lasten (fürs Import-Big-M)
         cl_peak = 0.0
+        # Kann ueberhaupt eine Last Netzstrom ziehen? Eine thermische Last mit
+        # no_grid_import nicht (Strafe je kWh Netzbezug) - nur die anderen
+        # brauchen die Hilfsbinaeren der DC-Ladegrenze weiter unten.
+        cl_netzbezug_moeglich = False
         for _ld in getattr(cfg, "controllable_loads", []):
             if not _ld.enabled:
                 continue
+            if not (_ld.type == "thermal" and _ld.no_grid_import):
+                cl_netzbezug_moeglich = True
             if _ld.type == "thermal":
                 cl_peak += sum(st.power_w for st in _ld.stages)
             elif _ld.power_profile_w:
@@ -1210,7 +1216,26 @@ class Optimizer:
             # Hauslast aus dem Netz kaufen) - das kann der E3DC im Automatik-
             # modus nicht ausführen und es umginge den AC-Wirkungsgrad.
             # Echtes Netzladen läuft explizit über ac (Befehl batt_grid_charge_w).
-            prob += dc[t] <= max(0.0, pv_t - load_t)
+            ueberschuss_t = max(0.0, pv_t - load_t)
+            prob += dc[t] <= ueberschuss_t
+            # ... und zwar auf den Ueberschuss nach ALLEN Verbrauchern. Mit
+            # der Grundlast allein durfte der ganze (PV - Grundlast) in den
+            # Akku, waehrend eine steuerbare Last oder das Auto im selben Slot
+            # aus dem Netz lief - dasselbe getarnte Netzladen, nur ueber die
+            # Last. Der E3DC laedt im Automatikbetrieb, was nach allen
+            # Verbrauchern uebrig ist. dc <= max(0, Ueberschuss - Auto - Lasten)
+            # ist nicht konvex, daher ein Binaer je betroffenem Slot - aber
+            # nur, wenn ein Verbraucher ueberhaupt Netzstrom ziehen darf: die
+            # Binaeren kosten Rechenzeit (Sommer-Replay 09.12.2026 mit Pool:
+            # in den schweren Faellen +30 bis +100 %), und bei einer Last mit
+            # no_grid_import plante schon das alte Modell kein getarntes
+            # Netzladen.
+            if ueberschuss_t > 0.0 and (
+                    car_max > 0.0 or (cl_netzbezug_moeglich and cl_peak > 0.0)):
+                dc_frei = lp_var(prob, f"dcfrei_{t}", cat="Binary")
+                prob += dc[t] <= ueberschuss_t * dc_frei
+                prob += (dc[t] <= ueberschuss_t - car[t] - cl_power[t]
+                         + (car_max + cl_peak) * (1 - dc_frei))
 
             # Wechselrichter-Durchsatz (mit Leistungs-Reserve #2)
             prob += pv_to_ac + dis[t] + ac[t] <= max_inv
@@ -1255,7 +1280,13 @@ class Optimizer:
 
             # Eigenverbrauchs-Priorität / kein Akku->Netz (außer Arbitrage):
             prob += soc[t + 1] >= (hb.max_soc_wh - EPS_SOC) * is_full[t]
-            prob += dc[t] + ac[t] >= (max_tot_ch - EPS_P) * at_max[t]
+            # "Laedt mit voller Leistung" = volle Leistung, die OHNE Netz
+            # erreichbar ist. Mit der Gesamtgrenze allein war at_max bei
+            # max_total_charge_w > max_dc_charge_w nur mit Netzladen
+            # erreichbar - das schliesst Einspeisen aus, und jeder asap-Slot
+            # mit PV-Ueberschuss ueber der DC-Grenze wurde unloesbar. Sind
+            # beide Grenzen gleich (Normalfall), aendert sich nichts.
+            prob += dc[t] + ac[t] >= (min(max_tot_ch, max_dc) - EPS_P) * at_max[t]
             # NETZ-Laden heißt Netz: die AC-Ladung darf den Netzbezug des Slots
             # nicht übersteigen. Ohne diese Kopplung durfte der Solver "ac" aus
             # PV-Überschuss speisen (imp=0) - physikalisch sinnlose Doppel-
@@ -1625,7 +1656,13 @@ class Optimizer:
                 residual = float(inp.house_load_w[k]) - float(inp.pv_w[k])
                 if 0.0 < residual < min_dis:
                     return residual
-                return max(0.0, residual - max_dis)
+                # Die Entladung begrenzt auch der Wechselrichter (PV + Akku
+                # <= max_inv). Mit max_dis allein war ein Slot mit mehr
+                # Restlast, als der WR neben der PV liefert, unloesbar, sobald
+                # max_discharge_w ueber der WR-Leistung lag.
+                dis_moeglich = min(
+                    max_dis, max(0.0, max_inv - max(0.0, float(inp.pv_w[k]))))
+                return max(0.0, residual - dis_moeglich)
 
             enforce_sufficiency = not bool(
                 getattr(cfg.optimization, "allow_grid_discharge", False))
@@ -1640,16 +1677,15 @@ class Optimizer:
                     for k in range(start, end))
                 available_wh = soc[start] - hb.min_soc_wh
                 # sufficient=0 ist nur erlaubt, wenn der Bedarf die verfuegbare
-                # Energie wirklich uebersteigt (1 Wh numerischer Abstand).
-                # Der Abstand gehoert auch auf die rechte Seite: sonst ist bei
-                # vollem Akku (available = usable) und einem Phasenbedarf unter
-                # 1 Wh - ein einzelner Slot mit 2-4 W Restlast zwischen
-                # Ueberschuss-Slots - auch sufficient=1 unzulaessig und der
-                # ganze Plan unloesbar. Mit usable + 1 ist sufficient=1 immer
-                # zulaessig (available <= usable, need >= 0); die Bedingung
-                # fuer sufficient=0 bleibt unveraendert.
-                prob += (available_wh - need_wh + 1.0
-                         <= (usable_wh + 1.0) * sufficient)
+                # Energie uebersteigt. Der numerische Abstand von 1 Wh liegt
+                # auf der SICHEREN Seite: sufficient wird erst ab
+                # available > need + 1 erzwungen. Frueher schon ab
+                # available > need - 1 - aber alle Defizit-Slots zu decken
+                # braucht den ganzen Bedarf; im Band dazwischen war der Plan
+                # unloesbar. sufficient=1 bleibt immer zulaessig
+                # (available <= usable, need >= 0).
+                prob += (available_wh - need_wh - 1.0
+                         <= usable_wh * sufficient)
                 for k in range(start, end):
                     local_import = g_imp[k] - ac[k]
                     unavoidable_base = _unavoidable_import_w(k)
@@ -2254,8 +2290,12 @@ class Optimizer:
             # "Laden gesperrt/gedrosselt", obwohl gar kein Akku-Eingriff vorliegt.
             cl_v = float(max(0.0, val(cl_power[t]))) if cl_power else 0.0
             load_t = float(max(0.0, inp.house_load_w[t])) + cl_v
-            nat_charge = min(max(0.0, pv_t - load_t), hb.max_dc_charge_w)
-            nat_dis = min(max(0.0, load_t - pv_t), hb.max_discharge_w)
+            # Gegen die PLANUNGSgrenzen (mit power_headroom_percent)
+            # vergleichen: mit den Nennleistungen galt jeder Slot an der
+            # gedrosselten Planungsgrenze als Eingriff und deckelte den E3DC
+            # genau dort, wo die Reserve dem Echtzeit-Regler bleiben soll.
+            nat_charge = min(max(0.0, pv_t - load_t), max_dc)
+            nat_dis = min(max(0.0, load_t - pv_t), max_dis)
             tol = 5.0
             # Ein Eingriff (Lade-/Entladesperre/-drossel) wird erst ab einer
             # SPÜRBAREN Abweichung vom Eigenverbrauch gemeldet. Bei PV≈Last ist

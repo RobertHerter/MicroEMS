@@ -24,14 +24,11 @@ class DispatchQualityTest(unittest.TestCase):
         hours = [day + timedelta(hours=index) for index in range(24)]
 
         micro_payload = zlib.compress(json.dumps({
-            "generated": (day + timedelta(seconds=10)).isoformat(),
-            "inputs": {"index": [stamp.isoformat() for stamp in quarters]},
-            "plan": {
-                "grid_import_w": [1100.0] * 96,
-                "grid_export_w": [0.0] * 96,
-                # MicroEMS stores end-of-slot SoC; the evaluator must shift it.
-                "house_soc_percent": [51.0] * 96,
-            },
+            "timestamps": [stamp.isoformat() for stamp in quarters],
+            "grid_import_w": [1100.0] * 96,
+            "grid_export_w": [0.0] * 96,
+            # MicroEMS stores end-of-slot SoC; the evaluator must shift it.
+            "house_soc_percent": [51.0] * 96,
         }).encode())
 
         def eos_payload(grid_wh, soc_pct):
@@ -43,30 +40,27 @@ class DispatchQualityTest(unittest.TestCase):
             }).encode())
 
         with tempfile.TemporaryDirectory() as directory:
-            micro_db = Path(directory) / "micro.sqlite"
+            # Alles liegt im Vergleichsarchiv, das der Export fuellt - die
+            # MicroEMS-Historie selbst oeffnet der Leitstand nicht mehr.
             eos_db = Path(directory) / "eos.sqlite"
-            connection = sqlite3.connect(micro_db)
+            connection = sqlite3.connect(eos_db)
             connection.execute(
-                "CREATE TABLE actuals (ts TEXT PRIMARY KEY, pv_w REAL, house_w REAL, "
-                "grid_w REAL, battery_w REAL, soc REAL)"
+                "CREATE TABLE micro_actuals (ts TEXT PRIMARY KEY, grid_w REAL, soc REAL)"
             )
             connection.execute(
-                "CREATE TABLE debug_snapshot "
-                "(id INTEGER PRIMARY KEY, generated TEXT, status TEXT, payload BLOB)"
+                "CREATE TABLE micro_midnight_plans "
+                "(day TEXT PRIMARY KEY, generated TEXT NOT NULL, payload BLOB NOT NULL)"
             )
             connection.executemany(
-                "INSERT INTO actuals VALUES(?,?,?,?,?,?)",
-                [(stamp.astimezone(utc).isoformat(), 0, 0, 1000.0, 0, 50.0)
+                "INSERT INTO micro_actuals VALUES(?,?,?)",
+                [(stamp.astimezone(utc).isoformat(), 1000.0, 50.0)
                  for stamp in quarters],
             )
             connection.execute(
-                "INSERT INTO debug_snapshot VALUES(?,?,?,?)",
-                (1, (day + timedelta(seconds=10)).isoformat(), "Optimal", micro_payload),
+                "INSERT INTO micro_midnight_plans VALUES(?,?,?)",
+                (str(day.date()), (day + timedelta(seconds=10)).isoformat(),
+                 micro_payload),
             )
-            connection.commit()
-            connection.close()
-
-            connection = sqlite3.connect(eos_db)
             connection.execute(
                 "CREATE TABLE forecast_snapshots "
                 "(system_id TEXT, issue_ts TEXT, payload BLOB, "
@@ -85,8 +79,7 @@ class DispatchQualityTest(unittest.TestCase):
             connection.close()
 
             quality = build_forecast_quality(
-                micro_db=micro_db,
-                eos_archive_db=eos_db,
+                archive_db=eos_db,
                 timezone_name=timezone_name,
                 now=datetime(2026, 8, 6, 12, tzinfo=tz),
                 lookback_days=7,
@@ -110,40 +103,37 @@ class DispatchQualityTest(unittest.TestCase):
         day = datetime(2026, 8, 5, tzinfo=tz)
         quarters = [day + timedelta(minutes=15 * index) for index in range(96)]
         payload = zlib.compress(json.dumps({
-            "inputs": {"index": [stamp.isoformat() for stamp in quarters]},
-            "plan": {
-                "grid_import_w": [1000.0] * 96,
-                "grid_export_w": [0.0] * 96,
-                "house_soc_percent": [50.0] * 96,
-            },
+            "timestamps": [stamp.isoformat() for stamp in quarters],
+            "grid_import_w": [1000.0] * 96,
+            "grid_export_w": [0.0] * 96,
+            "house_soc_percent": [50.0] * 96,
         }).encode())
 
         with tempfile.TemporaryDirectory() as directory:
-            micro_db = Path(directory) / "micro.sqlite"
-            connection = sqlite3.connect(micro_db)
+            # Archiv mit MicroEMS-Daten, aber noch ohne einen EOS-Stand.
+            archive = Path(directory) / "archive.sqlite"
+            connection = sqlite3.connect(archive)
             connection.execute(
-                "CREATE TABLE actuals (ts TEXT PRIMARY KEY, pv_w REAL, house_w REAL, "
-                "grid_w REAL, battery_w REAL, soc REAL)"
+                "CREATE TABLE micro_actuals (ts TEXT PRIMARY KEY, grid_w REAL, soc REAL)"
             )
             connection.execute(
-                "CREATE TABLE debug_snapshot "
-                "(id INTEGER PRIMARY KEY, generated TEXT, status TEXT, payload BLOB)"
+                "CREATE TABLE micro_midnight_plans "
+                "(day TEXT PRIMARY KEY, generated TEXT NOT NULL, payload BLOB NOT NULL)"
             )
             connection.executemany(
-                "INSERT INTO actuals VALUES(?,?,?,?,?,?)",
-                [(stamp.astimezone(ZoneInfo('UTC')).isoformat(), 0, 0, 1000, 0, 50)
+                "INSERT INTO micro_actuals VALUES(?,?,?)",
+                [(stamp.astimezone(ZoneInfo('UTC')).isoformat(), 1000, 50)
                  for stamp in quarters],
             )
             connection.execute(
-                "INSERT INTO debug_snapshot VALUES(?,?,?,?)",
-                (1, day.isoformat(), "Optimal", payload),
+                "INSERT INTO micro_midnight_plans VALUES(?,?,?)",
+                (str(day.date()), day.isoformat(), payload),
             )
             connection.commit()
             connection.close()
 
             quality = build_forecast_quality(
-                micro_db=micro_db,
-                eos_archive_db=Path(directory) / "missing.sqlite",
+                archive_db=archive,
                 timezone_name=timezone_name,
                 now=datetime(2026, 8, 6, 12, tzinfo=tz),
                 lookback_days=7,

@@ -30,14 +30,26 @@ ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 SNAPSHOTS = ROOT / "snapshots"
 MICROEMS_RUN = Path("/opt/ems/last_run_debug.json")
-MICROEMS_DB = Path("/opt/ems/e3dc_history.sqlite")
+# Einzige Datenbank des Leitstands. Neben den EOS-Staenden legt der Export
+# (scripts/e3dc_to_eos.py) hier auch die MicroEMS-Istwerte und je Tag den
+# ersten MicroEMS-Fahrplan nach Mitternacht ab. Die MicroEMS-Historie selbst
+# oeffnet der Leitstand nicht: sie laeuft im WAL-Modus, und unter
+# ProtectSystem=strict kann er die Begleitdateien dort nicht anlegen
+# ("unable to open database file", gemessen 09.12.2026).
 EOS_FORECAST_ARCHIVE = Path("/opt/eos/comparison/forecast_history.sqlite")
+# Der Export schreibt alle 15 Minuten ins Archiv, der Leitstand liest es als
+# fremder Benutzer ohne Schreibrecht (Rollback-Journal; im WAL-Modus ginge das
+# nicht). Waehrend eines Commits ist die Datei kurz exklusiv gesperrt: so lange
+# wartet ein Abruf, bevor er fuer DIESEN Abruf "nicht lesbar ... database is
+# locked" meldet. Der naechste liest wieder.
+ARCHIVE_BUSY_TIMEOUT_S = 5.0
 HORIZON_HOURS = 48
 QUARTERS = HORIZON_HOURS * 4
 # MicroEMS bewahrt die letzten 1000 Laeufe auf (write_debug_snapshot, rund
 # 10 Tage). Mit 14 Tagen nannte die Anzeige ein Fenster, dessen aelteste Tage
-# nie einen MicroEMS-Mitternachtsfahrplan haben konnten. Wer die Aufbewahrung
-# dort erhoeht, kann das Fenster hier nachziehen.
+# nie einen MicroEMS-Mitternachtsfahrplan haben konnten. Der Export legt je
+# Lauf LEITSTAND_ACTUALS_DAYS (14) Tage Istwerte ab; wer das Fenster hier
+# vergroessert, muss jene Zahl mitziehen.
 QUALITY_LOOKBACK_DAYS = 10
 # Nur Rueckfall: gerechnet wird mit der Kapazitaet aus dem juengsten
 # MicroEMS-Lauf (siehe battery_capacity_wh). Der Wert war fest verdrahtet und
@@ -150,10 +162,9 @@ def _note_unreadable(problems: list[str] | None, source: str, exc: Exception) ->
 
     Die Leser unten geben bei einem Fehler "keine Daten" zurueck - derselbe
     Wert wie fuer einen Tag, an dem es wirklich noch nichts gibt. Kann der
-    Dienst die Historie gar nicht oeffnen (WAL-Modus + ProtectSystem=strict:
-    "unable to open database file"), blieb der Abschnitt Mitternachtsfahrplan
-    deshalb leer, ohne dass irgendwo ein Fehler stand. Ohne Pfad, weil die
-    Meldung unangemeldet im Netz lesbar ist.
+    Dienst die Datenbank gar nicht oeffnen, blieb der Abschnitt
+    Mitternachtsfahrplan deshalb leer, ohne dass irgendwo ein Fehler stand.
+    Ohne Pfad, weil die Meldung unangemeldet im Netz lesbar ist.
     """
     if problems is None:
         return
@@ -163,18 +174,30 @@ def _note_unreadable(problems: list[str] | None, source: str, exc: Exception) ->
         problems.append(message)
 
 
+def _has_table(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
 def _read_actual_dispatch_day(
     database: Path, day: date, tz: ZoneInfo, problems: list[str] | None = None
 ) -> tuple[dict[str, dict[str, float]], int]:
     """Return hourly E3DC gross import mean power and SoC at the hour boundary."""
     start, _, end = _midnight_window(day, tz)
+    # Fehlt das Archiv oder die Tabelle, hat der Export sie nur noch nicht
+    # angelegt (erster Lauf nach dem Update): "noch keine Daten", kein Fehler.
+    if not database.exists():
+        return {}, 0
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            f"file:{database}?mode=ro", uri=True, timeout=ARCHIVE_BUSY_TIMEOUT_S
+        )
         rows = connection.execute(
-            "SELECT ts,grid_w,soc FROM actuals WHERE ts>=? AND ts<? ORDER BY ts",
+            "SELECT ts,grid_w,soc FROM micro_actuals WHERE ts>=? AND ts<? ORDER BY ts",
             (start.astimezone(timezone.utc).isoformat(),
              end.astimezone(timezone.utc).isoformat()),
-        ).fetchall()
+        ).fetchall() if _has_table(connection, "micro_actuals") else []
         connection.close()
     except (OSError, sqlite3.Error) as exc:
         _note_unreadable(problems, "MicroEMS-Istwerte", exc)
@@ -210,15 +233,23 @@ def _read_actual_dispatch_day(
 def _read_micro_midnight_dispatch(
     database: Path, day: date, tz: ZoneInfo, problems: list[str] | None = None
 ) -> tuple[str | None, dict[str, dict[str, float]]]:
-    """Read MicroEMS' first local-midnight dispatch from archived debug runs."""
+    """Read MicroEMS' first local-midnight dispatch of ``day`` from the archive.
+
+    Die Auswahl (erster optimaler Lauf zwischen 00:00 und 00:30 Ortszeit)
+    trifft der Export einmal je Tag und legt ihn unter dem Kalendertag ab.
+    """
     start, _, day_end = _midnight_window(day, tz)
+    if not database.exists():
+        return None, {}
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-        rows = connection.execute(
-            "SELECT generated,payload FROM debug_snapshot WHERE status='Optimal'"
-        ).fetchall()
+        connection = sqlite3.connect(
+            f"file:{database}?mode=ro", uri=True, timeout=ARCHIVE_BUSY_TIMEOUT_S
+        )
+        row = connection.execute(
+            "SELECT generated,payload FROM micro_midnight_plans WHERE day=?",
+            (day.isoformat(),),
+        ).fetchone() if _has_table(connection, "micro_midnight_plans") else None
         connection.close()
-        row = _first_local_midnight_row(rows, day, tz)
     except (OSError, sqlite3.Error) as exc:
         _note_unreadable(problems, "MicroEMS-Fahrpläne", exc)
         row = None
@@ -226,11 +257,10 @@ def _read_micro_midnight_dispatch(
         return None, {}
     try:
         payload = json.loads(zlib.decompress(row[1]).decode("utf-8"))
-        timestamps = payload["inputs"]["index"]
-        plan = payload["plan"]
-        imported = plan["grid_import_w"]
-        exported = plan["grid_export_w"]
-        soc_values = plan["house_soc_percent"]
+        timestamps = payload["timestamps"]
+        imported = payload["grid_import_w"]
+        exported = payload["grid_export_w"]
+        soc_values = payload["house_soc_percent"]
     except (KeyError, TypeError, ValueError, zlib.error, json.JSONDecodeError):
         return None, {}
     buckets: dict[str, dict[str, float]] = {}
@@ -287,11 +317,15 @@ def _read_eos_midnight_dispatch(
         return None, {}
     start, _, day_end = _midnight_window(day, tz)
     try:
-        connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            f"file:{database}?mode=ro", uri=True, timeout=ARCHIVE_BUSY_TIMEOUT_S
+        )
+        # Der Export legt Istwerte und MicroEMS-Fahrplaene VOR der ersten
+        # Optimierung ab; die Tabelle der EOS-Staende kann dann noch fehlen.
         rows = connection.execute(
             "SELECT issue_ts,payload FROM forecast_snapshots WHERE system_id=?",
             (system_id,),
-        ).fetchall()
+        ).fetchall() if _has_table(connection, "forecast_snapshots") else []
         connection.close()
         row = _first_local_midnight_row(rows, day, tz)
     except (OSError, sqlite3.Error) as exc:
@@ -366,8 +400,7 @@ def _dispatch_error(
 
 
 def build_forecast_quality(
-    micro_db: Path = MICROEMS_DB,
-    eos_archive_db: Path = EOS_FORECAST_ARCHIVE,
+    archive_db: Path = EOS_FORECAST_ARCHIVE,
     timezone_name: str = "Europe/Berlin",
     now: datetime | None = None,
     lookback_days: int = QUALITY_LOOKBACK_DAYS,
@@ -391,7 +424,7 @@ def build_forecast_quality(
     for offset in range(1, max(1, int(lookback_days)) + 1):
         target_day = current.date() - timedelta(days=offset)
         actual, actual_slots = _read_actual_dispatch_day(
-            micro_db, target_day, tz, problems
+            archive_db, target_day, tz, problems
         )
         expected_slots = round(
             (_midnight_window(target_day, tz)[2].astimezone(timezone.utc)
@@ -401,13 +434,13 @@ def build_forecast_quality(
         if actual_slots < expected_slots - 4 or len(actual) < 22:
             continue
         micro_issue, micro = _read_micro_midnight_dispatch(
-            micro_db, target_day, tz, problems
+            archive_db, target_day, tz, problems
         )
         import_issue, imported = _read_eos_midnight_dispatch(
-            eos_archive_db, "eos_import", target_day, tz, problems
+            archive_db, "eos_import", target_day, tz, problems
         )
         native_issue, native = _read_eos_midnight_dispatch(
-            eos_archive_db, "eos_native", target_day, tz, problems
+            archive_db, "eos_native", target_day, tz, problems
         )
         forecasts = {
             "microems": (micro_issue, micro),

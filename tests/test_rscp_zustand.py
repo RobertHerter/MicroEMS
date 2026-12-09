@@ -302,3 +302,95 @@ def test_abschalten_mit_gescheiterter_freigabe_versucht_es_weiter():
         assert link._limits_active is False
     finally:
         link.close()
+
+
+# ---- Offener Punkt 17: Abregelung nach hartem Prozessende ----------------- #
+def _hart_beendet(tmp_path):
+    """Ein Prozess regelt ab und stirbt dann hart (kein close())."""
+    merker = str(tmp_path / "e3dc_abregelung.json")
+    cfg, alt = _link(control_enabled=True, curtailment_control_enabled=True,
+                     curtailment_state_path=merker)
+    status = alt.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 4100})
+    assert status["state"] == "curtailment_confirmed"
+    geraet = alt._e3dc
+    assert geraet.derate_percent == 0.25
+    # hartes Ende nachstellen: Watchdog anhalten, OHNE die Grenze zu loesen
+    alt._curtailment_active = False
+    alt._e3dc = None
+    alt.close()
+    return merker, geraet
+
+
+def _neuer_prozess(merker, geraet):
+    cfg, neu = _link(control_enabled=True, curtailment_control_enabled=True,
+                     curtailment_state_path=merker)
+    neu._e3dc = geraet
+    return neu
+
+
+def test_abregelung_des_vorgaengers_wird_nach_hartem_ende_aufgehoben(tmp_path):
+    """Der neue Prozess begann mit _curtailment_active = False und merkte sich
+    die liegengebliebenen 25 % sogar als "Normalwert" - die PV blieb fuer
+    immer gedrosselt."""
+    merker, geraet = _hart_beendet(tmp_path)
+    neu = _neuer_prozess(merker, geraet)
+    try:
+        befund = neu.adopt_stale_curtailment()
+        assert befund["found"] is True
+        assert neu._curtailment_active is True
+        neu.apply_pv_curtailment({"pv_w": 0.0, "pv_curtail_w": 0.0})
+        assert geraet.derate_percent == 1.0
+    finally:
+        neu.close()
+
+
+def test_fremde_pv_grenze_ohne_merker_bleibt_unangetastet(tmp_path):
+    """Eine vom Installateur gesetzte Grenze (70-%-Regel) ist am Geraet nicht
+    von einem Rest des EMS zu unterscheiden - nur der Merker sagt es."""
+    merker = str(tmp_path / "e3dc_abregelung.json")
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True,
+                      curtailment_state_path=merker)
+    link._e3dc.derate_percent = 0.7
+    try:
+        assert link.adopt_stale_curtailment()["found"] is False
+        assert link._curtailment_active is False
+        link.apply_pv_curtailment({"pv_w": 0.0, "pv_curtail_w": 0.0})
+        assert link._e3dc.derate_percent == 0.7
+    finally:
+        link.close()
+
+
+def test_merker_ist_nach_dem_aufheben_geloescht(tmp_path):
+    merker = str(tmp_path / "e3dc_abregelung.json")
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True,
+                      curtailment_state_path=merker)
+    geraet = link._e3dc
+    link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 4100})
+    link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 0.0})
+    link.close()
+    neu = _neuer_prozess(merker, geraet)
+    try:
+        assert neu.adopt_stale_curtailment()["found"] is False
+    finally:
+        neu.close()
+
+
+def test_ohne_merkerpfad_wird_nichts_geschrieben(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg, link = _link(control_enabled=True, curtailment_control_enabled=True)
+    link.apply_pv_curtailment({"pv_w": 8200, "pv_curtail_w": 4100})
+    link.close()
+    assert list(tmp_path.iterdir()) == []
+    assert link.adopt_stale_curtailment()["found"] is None
+
+
+def test_konfiguration_legt_den_merker_neben_die_historie(tmp_path):
+    import pathlib
+    import shutil
+    from ems.config import load_config
+    wurzel = pathlib.Path(__file__).resolve().parents[1]
+    shutil.copy(wurzel / "config.example.yaml", tmp_path / "config.yaml")
+    c = load_config(str(tmp_path / "config.yaml"))
+    hist = pathlib.Path(c.e3dc_rscp.history_db_path)
+    assert pathlib.Path(c.e3dc_rscp.curtailment_state_path) == (
+        hist.parent / "e3dc_abregelung.json")

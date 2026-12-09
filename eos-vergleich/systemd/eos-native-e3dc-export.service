@@ -7,3 +7,26 @@ Requires=docker.service
 Type=oneshot
 ExecStart=/opt/ems/.venv/bin/python /opt/eos/scripts/e3dc_to_eos.py --url http://127.0.0.1:8523 --hours 720 --measurements-only --refresh-predictions --optimize --optimization-timeout 600 --archive-system eos_native
 TimeoutStartSec=900
+# Ohne root: der Interpreter liegt in /opt/ems/.venv und gehoert dem Benutzer
+# ems. Als root gestartet war jeder, der dort Code unterbringt, binnen einer
+# Viertelstunde root. Der Lauf braucht nichts davon - er liest die Historie,
+# spricht mit EOS auf localhost und schreibt ins Vergleichsarchiv.
+User=ems
+Group=ems
+# Der Leitstand liest das Vergleichsarchiv als fremder Benutzer
+# (eos-leitstand): legt der Export es neu an, muss es fuer andere lesbar
+# entstehen (644). Die Journaldatei bekommt von SQLite die Rechte des Archivs,
+# die Sperrdatei oeffnet nur der Export selbst.
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# /opt/ems: die Historie laeuft im WAL-Modus. SQLite muss dafuer die -shm-Datei
+# neben der Datenbank anlegen duerfen, auch wenn nur gelesen wird (mode=ro
+# reicht nicht). /opt/eos/comparison: Vergleichsarchiv samt Journaldatei und
+# die gemeinsame Sperrdatei beider Export-Units.
+ReadWritePaths=/opt/ems /opt/eos/comparison
+# Der Export liest die EMS-Konfiguration nie; mit "-", weil es die
+# Overrides-Datei nicht auf jeder Anlage gibt.
+InaccessiblePaths=-/opt/ems/config.yaml -/opt/ems/config_overrides.yaml

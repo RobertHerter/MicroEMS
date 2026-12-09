@@ -203,6 +203,7 @@ class HomeyMqttPublisher:
         self._recalc_timer: Optional[threading.Timer] = None
         self._unknown_slugs: set = set()
         self.car_boost = False
+        self._car_boost_since = 0.0
         self.departure_override: Optional[dtime] = None
         self.departure_disabled = False   # Urlaubsmodus: keine Abfahrten
         self.target_soc_override: Optional[float] = None
@@ -557,6 +558,7 @@ class HomeyMqttPublisher:
             self._request_recalc()
         elif msg.topic.endswith("/cmd/car_boost"):
             self.car_boost = payload in ("1", "true", "on", "an")
+            self._car_boost_since = _time.monotonic()
             log.info("MQTT-Kommando: car_boost = %s.", self.car_boost)
             self._request_recalc()   # Sollwerte sofort neu publizieren
         elif msg.topic.endswith("/cmd/car_departure_time"):
@@ -615,12 +617,32 @@ class HomeyMqttPublisher:
             except ValueError:
                 log.warning("MQTT-Kommando: ungültiger %s_soc '%s'.", which, payload)
                 return
-            if not 0.0 <= v <= 100.0:
-                log.warning("MQTT-Kommando: %s_soc %.0f außerhalb 0..100 %%.", which, v)
+            # Konfigurierbare Grenze je Richtung (siehe MqttConfig).
+            lo, hi = ((0.0, float(self.cfg.min_soc_command_max_percent))
+                      if which == "min" else
+                      (float(self.cfg.max_soc_command_min_percent), 100.0))
+            if not lo <= v <= hi:
+                log.warning("MQTT-Kommando: %s_soc %.0f außerhalb %.0f..%.0f %% "
+                            "– ignoriert.", which, v, lo, hi)
                 return
             setattr(self, attr, v)
             log.info("MQTT-Kommando: Haus-Akku %s_soc = %.0f %%.", which, v)
         self._request_recalc()
+
+    def _car_boost_active(self) -> bool:
+        """Boost noch gueltig? Nach mqtt.car_boost_max_hours endet er von
+        selbst: er lief sonst, bis der GEPLANTE Auto-SoC das Ziel erreichte -
+        bei falschem SoC also beliebig lange mit voller Ladeleistung."""
+        if not self.car_boost:
+            return False
+        grenze_h = float(getattr(self.cfg, "car_boost_max_hours", 0.0) or 0.0)
+        if grenze_h > 0.0 and (_time.monotonic() - self._car_boost_since
+                               > grenze_h * 3600.0):
+            self.car_boost = False
+            log.warning("car_boost nach %.0f h ohne erreichtes Ziel beendet "
+                        "(mqtt.car_boost_max_hours).", grenze_h)
+            return False
+        return True
 
     def apply_battery_overrides(self, hb) -> None:
         """Überträgt die per MQTT gesetzten Haus-Akku-SoC-Grenzen (oder die
@@ -855,7 +877,7 @@ class HomeyMqttPublisher:
             }
             # car_boost (per ems/cmd/car_boost): Auto sofort mit Max-Leistung
             # laden, bis der Ziel-SoC erreicht ist - unabhängig vom Optimierer.
-            if self.car_boost:
+            if self._car_boost_active():
                 car_soc = row.get("car_soc_percent")
                 if car_soc is not None and pd.notna(car_soc) and \
                         float(car_soc) >= self.vehicle.target_soc_percent:

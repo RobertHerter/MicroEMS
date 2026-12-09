@@ -750,6 +750,14 @@ class MqttConfig:
     username: str = ""
     password: str = ""
     base_topic: str = "ems"
+    # Grenzen der eingehenden Befehle. ems/cmd/min_soc nimmt hoechstens diesen
+    # Wert an, ems/cmd/max_soc mindestens jenen: 99 % Mindest-SoC erzwaenge
+    # Halten oder Netzladen, ein Maximal-SoC nahe 0 macht den Plan unloesbar -
+    # und die Nachricht bleibt im Broker gespeichert.
+    min_soc_command_max_percent: float = 80.0
+    max_soc_command_min_percent: float = 20.0
+    # ems/cmd/car_boost endet nach so vielen Stunden von selbst (0 = nie).
+    car_boost_max_hours: float = 12.0
     publish_setpoints: bool = True
     publish_schedule_json: bool = True
     qos: int = 1
@@ -1056,6 +1064,9 @@ class E3DCRscpConfig:
     curtailment_control_enabled: bool = False
     curtailment_normal_percent: float = 100.0
     curtailment_verify_tolerance_percent: float = 1.0
+    # Merker "das EMS hat die PV-Grenze gesetzt" (JSON). load_config legt ihn
+    # neben die Historie; None = kein Merker (Tests, direkt gebaute Configs).
+    curtailment_state_path: Optional[str] = None
     grid_sign: float = 1.0               # Vorzeichen Netz (+ = Bezug)
     batt_sign: float = 1.0               # Vorzeichen Akku (+ = Laden)
     # Verbrauchsprognose aus lokaler SQLite (per RSCP gefüllt) statt InfluxDB.
@@ -1944,6 +1955,11 @@ def load_config(path: str) -> Config:
         username=m.get("username", ""),
         password=m.get("password", ""),
         base_topic=m.get("base_topic", "ems"),
+        min_soc_command_max_percent=float(
+            m.get("min_soc_command_max_percent", 80.0)),
+        max_soc_command_min_percent=float(
+            m.get("max_soc_command_min_percent", 20.0)),
+        car_boost_max_hours=float(m.get("car_boost_max_hours", 12.0)),
         publish_setpoints=_cfg_bool(m, "publish_setpoints", True, "mqtt"),
         publish_schedule_json=_cfg_bool(m, "publish_schedule_json", True, "mqtt"),
         qos=int(m.get("qos", 1)),
@@ -1953,6 +1969,11 @@ def load_config(path: str) -> Config:
                          else MqttConfig().schedule_fields),
         schedule_max_hours=int(m.get("schedule_max_hours", 24)),
     )
+    for name in ("min_soc_command_max_percent", "max_soc_command_min_percent"):
+        if not 0.0 <= getattr(mqtt, name) <= 100.0:
+            raise ValueError(f"mqtt.{name} muss zwischen 0 und 100 liegen.")
+    if not mqtt.car_boost_max_hours >= 0.0:
+        raise ValueError("mqtt.car_boost_max_hours muss >= 0 sein.")
 
     d = raw.get("dashboard", {})
     dashboard = DashboardConfig(
@@ -2213,6 +2234,9 @@ def load_config(path: str) -> Config:
         batt_sign=float(e.get("batt_sign", 1.0)),
         history_source=_cfg_bool(e, "history_source", False, "e3dc_rscp"),
         history_db_path=e.get("history_db_path", "./e3dc_history.sqlite"),
+        curtailment_state_path=(e.get("curtailment_state_path") or os.path.join(
+            os.path.dirname(e.get("history_db_path", "./e3dc_history.sqlite"))
+            or ".", "e3dc_abregelung.json")),
         history_backfill_days=int(e.get("history_backfill_days", 730)),
         history_settle_minutes=int(e.get("history_settle_minutes", 60)),
         history_overlap_hours=int(e.get("history_overlap_hours", 3)),

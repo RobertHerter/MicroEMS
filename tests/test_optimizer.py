@@ -1225,3 +1225,204 @@ def test_make_solver_time_limit_override():
     assert getattr(make_solver(cfg, exact=True, time_limit_s=30.0),
                    "timeLimit", None) == 30.0
     assert getattr(make_solver(cfg), "timeLimit", None) == 60
+
+
+# ---- Offener Punkt 14 der Pruefung vom 09.12.2026 ------------------------- #
+@pytest.mark.parametrize("grenzen", [
+    {"max_charge_w": 9000.0},                    # z.B. per autoread_limits
+    {"max_charge_w": None, "max_ac_charge_w": 7000.0},
+])
+def test_asap_stays_feasible_when_total_charge_limit_exceeds_dc_limit(grenzen):
+    """"Laedt mit voller Leistung" war an die GESAMT-Ladegrenze gebunden. Liegt
+    sie ueber der DC-Grenze, ist sie nur mit Netzladen erreichbar - und das
+    schliesst Einspeisen aus. Jeder asap-Slot mit PV-Ueberschuss ueber der
+    DC-Grenze und nicht vollem Akku war unloesbar; der ganze Horizont fiel auf
+    "auto" zurueck. autoread_limits ueberschreibt beim Start nur max_charge_w."""
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    cfg.optimization.charge_strategy = "asap"
+    hb = cfg.house_battery
+    hb.capacity_wh = 30000.0
+    hb.max_dc_charge_w = 5000.0
+    for name, wert in grenzen.items():
+        setattr(hb, name, wert)
+    assert hb.max_total_charge_w > hb.max_dc_charge_w
+    idx = _day_index("2026-06-10")
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(
+        _inputs(idx, pv=_pv_gauss(idx, 8000), soc=3000))
+    assert not res.infeasible, res.infeasible_reason
+    t = res.table
+    # Die Regel selbst bleibt: eingespeist wird nur bei vollem Akku oder
+    # voller Ladung aus PV.
+    einspeisung = t["grid_export_w"] > TOL
+    voll = t["house_soc_wh"] >= hb.max_soc_wh - 50.0
+    volle_ladung = (t["batt_dc_charge_w"] + t["batt_ac_charge_w"]
+                    >= hb.max_dc_charge_w - 50.0)
+    assert (voll | volle_ladung)[einspeisung].all()
+
+
+# ---- Offener Punkt 15 der Pruefung vom 09.12.2026 ------------------------- #
+def _plan_mit_last_im_ueberschuss(strategie: str):
+    from ems.config import ControllableLoad
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    cfg.optimization.charge_strategy = strategie
+    cfg.controllable_loads = [ControllableLoad(
+        name="wp", type="deferrable", power_w=2000.0, runtime_minutes=240.0,
+        window_from_hour=11, window_to_hour=15, switch_penalty_ct=0.0,
+        deadline_hours=0.0)]
+    idx = _day_index("2026-10-10")
+    h = np.asarray(idx.hour, dtype=float)
+    preis = np.where((h >= 10) & (h < 16), 12.0, 40.0)
+    last = np.where(h >= 17, 1500.0, 400.0)
+    inp = _inputs(idx, pv=_pv_gauss(idx, 3500), load=last, price=preis,
+                  soc=1000)
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(inp)
+    assert not res.infeasible, res.infeasible_reason
+    return cfg, inp, res
+
+
+@pytest.mark.parametrize("strategie", ["peak", "asap"])
+def test_dc_charge_is_limited_to_the_surplus_left_by_controllable_loads(strategie):
+    """Die DC-Ladegrenze rechnete nur mit der Grundlast. Lief im selben Slot
+    eine steuerbare Last, durfte der ganze (PV - Grundlast) in den Akku und die
+    Last kam aus dem Netz: getarntes Netzladen. Der E3DC fuehrt das im
+    Automatikbetrieb nicht aus - er laedt nur, was nach ALLEN Verbrauchern
+    uebrig ist; der geplante SoC war zu hoch."""
+    cfg, inp, res = _plan_mit_last_im_ueberschuss(strategie)
+    t = res.table
+    rest = (t["pv_w"] - t["house_load_w"] - t["load_wp_w"]).clip(lower=0.0)
+    zuviel = (t["batt_dc_charge_w"] - rest).clip(lower=0.0)
+    assert zuviel.max() <= 5.0, (
+        f"{int((zuviel > 5.0).sum())} Slots mit DC-Laden ueber dem Rest-"
+        f"Ueberschuss, {zuviel.sum() * 0.25 / 1000:.2f} kWh")
+
+
+def test_validator_flags_dc_charge_beyond_the_surplus_after_loads():
+    """Die Planpruefung hatte dieselbe Luecke und meldete nichts."""
+    from ems.validate import validate_plan
+    cfg, inp, res = _plan_mit_last_im_ueberschuss("peak")
+    t = res.table
+    laeuft = t["load_wp_w"] > 5.0
+    assert laeuft.any()
+    # Plan verfaelschen: im ersten Slot mit laufender Last den ganzen
+    # Grundlast-Ueberschuss laden.
+    k = t.index[laeuft][0]
+    t.loc[k, "batt_dc_charge_w"] = max(0.0, t.loc[k, "pv_w"]
+                                       - t.loc[k, "house_load_w"])
+    assert t.loc[k, "batt_dc_charge_w"] > 200.0
+    regeln = [v.rule for v in validate_plan(cfg, res, inp)
+              if v.severity == "error"]
+    assert "pv.dc_le_surplus" in regeln
+
+
+# ---- Offener Punkt 16 der Pruefung vom 09.12.2026 (Kleinteile) ------------ #
+def _nacht_index(stunden: int = 6) -> pd.DatetimeIndex:
+    return pd.date_range(pd.Timestamp("2026-12-10 00:00", tz="Europe/Berlin"),
+                         periods=stunden * 4, freq="15min")
+
+
+def test_hold_rule_allows_the_import_the_inverter_cannot_avoid():
+    """Der "unvermeidbare Netzbezug" der Halteregel rechnete nur mit der
+    Entladeleistung des Akkus. Die Entladung ist aber auch durch den
+    Wechselrichter begrenzt: bei max_discharge_w > WR-Leistung (so setzt es
+    _apply_system_limits: 12120 W gegen 12000 W) und einem Slot mit mehr
+    Last als der WR liefert war der Plan unloesbar."""
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    cfg.inverter.max_ac_power_w = 12000.0
+    cfg.house_battery.max_discharge_w = 12120.0
+    cfg.house_battery.capacity_wh = 20000.0
+    idx = _nacht_index()
+    last = np.full(len(idx), 600.0)
+    last[0] = 12500.0
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(
+        _inputs(idx, load=last, soc=15000))
+    assert not res.infeasible, res.infeasible_reason
+    assert res.table["grid_import_w"].iloc[0] == pytest.approx(500.0, abs=5.0)
+
+
+@pytest.mark.parametrize("abstand_wh", [-5.0, -0.5, -0.05, 0.5, 5.0])
+def test_sufficiency_has_no_infeasible_band_just_below_the_need(abstand_wh):
+    """sufficient wurde erzwungen, sobald die verfuegbare Energie mehr als
+    Bedarf - 1 Wh betrug; alle Defizit-Slots zu decken braucht aber den
+    ganzen Bedarf. Dazwischen (available in (need - 1, need)) war der Plan
+    unloesbar - ein Zyklus Rueckfall auf "auto" samt Alarm."""
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    hb = cfg.house_battery
+    idx = _nacht_index()
+    bedarf = len(idx) * 600.0 * 0.25 / hb.discharge_efficiency
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(
+        _inputs(idx, load=600.0, soc=hb.min_soc_wh + bedarf + abstand_wh))
+    assert not res.infeasible, res.infeasible_reason
+
+
+def test_power_headroom_does_not_become_a_limit_command():
+    """power_headroom_percent soll dem Echtzeit-Regler Reserve LASSEN. Die
+    Befehlsuebersetzung verglich die gedrosselt geplante Leistung aber mit
+    der vollen Nennleistung und meldete jeden Slot an der Planungsgrenze als
+    Eingriff - der E3DC wurde genau dort gedeckelt."""
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    cfg.optimization.power_headroom_percent = 10.0
+    cfg.optimization.charge_strategy = "asap"
+    cfg.house_battery.capacity_wh = 30000.0
+    idx = _day_index("2026-06-10")
+    last = np.full(len(idx), 500.0)
+    last[80:84] = 7000.0
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(
+        _inputs(idx, pv=_pv_gauss(idx, 8000), load=last, soc=6000))
+    assert not res.infeasible
+    t = res.table
+    hb = cfg.house_battery
+    an_ladegrenze = t["batt_dc_charge_w"] >= 0.9 * hb.max_dc_charge_w - 5.0
+    an_entladegrenze = t["batt_discharge_w"] >= 0.9 * hb.max_discharge_w - 5.0
+    assert an_ladegrenze.any() and an_entladegrenze.any()
+    assert not t.loc[an_ladegrenze, "mode"].isin(
+        ["limit_charge", "block_charge"]).any()
+    assert not t.loc[an_entladegrenze, "mode"].isin(
+        ["limit_discharge", "hold"]).any()
+
+
+def _dcfrei_variablen(monkeypatch, lasten) -> int:
+    """Zaehlt die Hilfsbinaeren der DC-Ladegrenze, die ein Lauf anlegt."""
+    import ems.optimizer as O
+    namen = []
+    echt = O.lp_var
+
+    def mitschreiben(prob, name, *a, **k):
+        namen.append(name)
+        return echt(prob, name, *a, **k)
+
+    monkeypatch.setattr(O, "lp_var", mitschreiben)
+    cfg = make_config()
+    cfg.vehicle.enabled = False
+    cfg.controllable_loads = lasten
+    idx = _day_index("2026-06-10")
+    res = Optimizer(cfg, store_warm=False, stabilize_plan=False).solve(
+        _inputs(idx, pv=_pv_gauss(idx, 6000), load=400.0, soc=3000,
+                ambient_temp_c=np.full(len(idx), 20.0),
+                load_state={"pool": 27.5}))
+    assert not res.infeasible, res.infeasible_reason
+    return sum(n.startswith("dcfrei_") for n in namen)
+
+
+def test_dc_surplus_binaries_only_where_a_load_can_draw_from_the_grid(monkeypatch):
+    """Die Hilfsbinaeren der DC-Ladegrenze kosten Rechenzeit (Sommer-Replay
+    09.12.2026 mit Pool: 12 Staende, in den schweren Faellen +30 bis +100 %,
+    einmal ins Zeitlimit) und nuetzen nur, wo eine Last ueberhaupt Netzstrom
+    ziehen darf. Eine thermische Last mit no_grid_import kann das nicht -
+    dort hat das alte Modell im Replay kein getarntes Netzladen geplant."""
+    from ems.config import ControllableLoad, LoadStage
+
+    def pool(nur_pv: bool):
+        return ControllableLoad(
+            name="pool", type="thermal", volume_l=7000.0, target_c=28.0,
+            min_c=27.0, max_c=29.0, loss_w_per_k=100.0, switch_penalty_ct=0.0,
+            no_grid_import=nur_pv,
+            stages=[LoadStage(name="klein", power_w=400.0, heat_w=3000.0)])
+
+    assert _dcfrei_variablen(monkeypatch, [pool(True)]) == 0
+    assert _dcfrei_variablen(monkeypatch, [pool(False)]) > 0
+    assert _dcfrei_variablen(monkeypatch, []) == 0

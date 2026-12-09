@@ -11,6 +11,7 @@ Ist für einen Slot zu wenig Historie vorhanden, greift eine Fallback-Kaskade
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -24,6 +25,8 @@ log = logging.getLogger("ems.forecast")
 # run_once ruft forecast() mehrfach pro Zyklus mit DERSELBEN Historie auf
 # (Haupt-Prognose + Dashboard) - so wird nur einmal trainiert statt mehrfach.
 _ML_CACHE: dict = {}
+# Haupt-Thread (Zyklus) und Schatten-Thread (load_models) teilen den Cache.
+_ML_CACHE_LOCK = threading.Lock()
 
 
 def _season(month: np.ndarray) -> np.ndarray:
@@ -189,7 +192,18 @@ class LoadForecaster:
         fp = (len(X_train), tuple(X_train.columns), str(X_train.index[0]),
               str(X_train.index[-1]), round(float(np.nansum(y_train)), 3),
               None if w_train is None else round(float(np.nansum(w_train)), 6))
-        cached = _ML_CACHE.get(fp)
+        with _ML_CACHE_LOCK:
+            cached = _ML_CACHE.pop(fp, None)
+            if cached is not None:
+                # Treffer ans Ende: abgeraeumt wird das am laengsten UNGENUTZTE
+                # Modell, nicht das aelteste. Der ML-Kandidat liest jeden
+                # Zyklus dasselbe Tagesmodell, die Intraday-Korrektur legt
+                # jeden Zyklus ein neues an (Historie um einen Slot gewachsen)
+                # - nach Einfuege-Reihenfolge flog das Tagesmodell deshalb
+                # jeden vierten Zyklus heraus und wurde im Haupt-Thread vor dem
+                # Solver neu trainiert (nachgestellt mit den Daten vom
+                # 08.12.2026: 02:15 und 03:15 UTC je 2,5-3,5 s auf einem Kern).
+                _ML_CACHE[fp] = cached
         if cached is not None:
             model, train_cols = cached
         else:
@@ -200,9 +214,10 @@ class LoadForecaster:
                                                   max_iter=150, random_state=42)
             model.fit(X_train, y_train, sample_weight=w_train)
             train_cols = list(X_train.columns)
-            _ML_CACHE[fp] = (model, train_cols)
-            if len(_ML_CACHE) > 4:                 # nur die letzten paar behalten
-                _ML_CACHE.pop(next(iter(_ML_CACHE)))
+            with _ML_CACHE_LOCK:
+                _ML_CACHE[fp] = (model, train_cols)
+                while len(_ML_CACHE) > 4:          # nur die letzten paar behalten
+                    _ML_CACHE.pop(next(iter(_ML_CACHE)))
         return model.predict(fut_feat.reindex(columns=train_cols))
 
     def forecast(

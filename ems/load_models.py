@@ -36,6 +36,9 @@ _ML_LOCK = threading.Lock()
 _ML_PENDING = {}
 _ML_TRAINING = set()
 _ML_READY = set()
+# Datenbasis ("history") des zuletzt fertig trainierten Schattenmodells. Sie
+# rechnet weiter, solange das Modell zur aktuellen Datenbasis noch aussteht.
+_ML_LAST = {}
 
 
 def status() -> dict:
@@ -192,9 +195,37 @@ def disaggregate(config, forecaster, history: pd.Series, now):
     return training, evaluation, diag
 
 
+def _previous_ml_history(start, horizon_slots: int, slot_minutes: int):
+    """Datenbasis des zuletzt fertigen Schattenmodells, falls sie den Horizont
+    noch traegt (sonst None). Nur unter ``_ML_LOCK`` aufrufen.
+
+    Das ML-Merkmal ``lag_7d`` liest die Historie sieben Tage vor jedem
+    Zielslot. Reicht sie dafuer nicht mehr bis zum Ende des Horizonts (mehrere
+    Tage ohne fertiges Training), faellt der Kandidat wie bisher aus.
+    """
+    previous = _ML_LAST.get("history")
+    if previous is None or previous.empty:
+        return None
+    last_target = pd.Timestamp(start) + pd.Timedelta(
+        minutes=int(slot_minutes) * max(0, int(horizon_slots) - 1))
+    if last_target - pd.Timedelta(days=7) > previous.index[-1]:
+        return None
+    return previous
+
+
 def candidate_forecasts(forecaster, history: pd.Series, start,
                         horizon_slots: int, **forecast_kwargs) -> dict:
-    """Alle Lastmodelle mit identischer Datenbasis berechnen."""
+    """Alle Lastmodelle mit identischer Datenbasis berechnen.
+
+    Das ML-Modell wird im Hintergrund trainiert (``start_pending_ml_training``).
+    Bis das Modell zur aktuellen Datenbasis fertig ist, rechnet der ML-Kandidat
+    mit der zuletzt fertigen weiter. Vorher fiel er in dieser Zeit ganz aus:
+    nach der taeglichen Stichzeit wechselt der Bereitschaftsschluessel fuenf
+    Zyklen lang (jeder bringt noch einen Slot von vor der Stichzeit,
+    ``history_settle_minutes``), und ``combine`` lieferte dort reines
+    similar_days. Im Archiv 28.07.-09.12.2026: 134 von 135 Naechten, je fuenf
+    Staende (01:00-02:00 MEZ).
+    """
     config = forecaster.cfg
     configured = config.forecast.method
     methods = (["similar_days", "ml"]
@@ -234,8 +265,12 @@ def candidate_forecasts(forecaster, history: pd.Series, start,
                             {name: (value.copy()
                                     if hasattr(value, "copy") else value)
                              for name, value in forecast_kwargs.items()})
+                    previous = None if ready else _previous_ml_history(
+                        start, horizon_slots, config.general.slot_minutes)
                 if not ready:
-                    continue
+                    if previous is None:
+                        continue
+                    model_history = previous
             out[method] = forecaster.forecast(
                 model_history, start, horizon_slots, **forecast_kwargs)
     finally:
@@ -261,6 +296,7 @@ def start_pending_ml_training() -> bool:
                 history, start, horizon_slots, **kwargs)
             with _ML_LOCK:
                 _ML_READY.add(key)
+                _ML_LAST["history"] = history
             log.info(
                 "ML-Lastschattenmodell trainiert; ab dem nächsten Zyklus "
                 "im Horizontvergleich.")
