@@ -56,6 +56,8 @@ class DriftMonitor:
             config.monitoring, "efficiency_window_days", 7.0))
         self.eff_alert = float(getattr(
             config.monitoring, "efficiency_alert_percent", 6.0))
+        self.ac_days = float(getattr(
+            config.monitoring, "ac_charge_window_days", 30.0))
         self.exec_days = float(getattr(
             config.monitoring, "execution_bias_window_days", 7.0))
         self.exec_alert_w = float(getattr(
@@ -136,7 +138,9 @@ class DriftMonitor:
 
         Der Wert entscheidet jede Netzlade-Arbitrage. Gemessen wird der Sprung
         der E3DC-Hauslast in Netzladeslots (siehe ems/battery_calibration.py);
-        die Karte zeigt "sammelt", solange zu wenige Slots vorliegen.
+        die Karte zeigt "sammelt", solange zu wenige Slots vorliegen. Eigenes
+        Fenster (``ac_charge_window_days``, Standard 30 Tage): Netzladen ist
+        selten, in 7 Tagen kamen oft keine 4 brauchbaren Slots zusammen.
         """
         from .battery_calibration import fit_ac_charge_efficiency
         from .local_history import read_actual
@@ -144,7 +148,7 @@ class DriftMonitor:
         hb = self.cfg.house_battery
         db = self.cfg.e3dc_rscp.history_db_path
         tz = self.cfg.general.timezone
-        start = now - timedelta(days=self.eff_days)
+        start = now - timedelta(days=self.ac_days)
         try:
             frame = pd.DataFrame({
                 "battery_w": read_actual(db, "battery_w", start, now, tz),
@@ -166,7 +170,7 @@ class DriftMonitor:
             return {"measured": None, "model": round(model, 3),
                     "windows": fit.get("n_slots", 0),
                     "hours": fit.get("hours", 0.0),
-                    "window_days": round(float(self.eff_days), 1),
+                    "window_days": round(float(self.ac_days), 1),
                     "evaluated_at": pd.Timestamp(now).isoformat(),
                     "collecting": True, "alert": False}
         deviation = 100.0 * (gemessen - model) / max(1e-6, model)
@@ -176,7 +180,7 @@ class DriftMonitor:
                "inverter_efficiency": fit.get("inverter_efficiency"),
                "grid_kwh": fit.get("grid_kwh"),
                "dispersion": fit.get("dispersion"),
-               "window_days": round(float(self.eff_days), 1),
+               "window_days": round(float(self.ac_days), 1),
                "threshold_percent": round(float(self.eff_alert), 1),
                "evaluated_at": pd.Timestamp(now).isoformat(),
                "alert": abs(deviation) > self.eff_alert}

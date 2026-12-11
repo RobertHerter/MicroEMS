@@ -682,6 +682,10 @@ monitoring:
   # Warnschwelle als RELATIVE Abweichung (%) zwischen gemessenem und
   # konfiguriertem Entladewirkungsgrad.
   efficiency_alert_percent: 6.0
+  # Eigenes Fenster fuer den AC-Ladewirkungsgrad (Netz -> Speicher): aus dem
+  # Netz wird nur an einzelnen Tagen geladen, und je Ladeblock taugen nur die
+  # Randslots. 7 Tage reichen dafuer selten (gleiche Warnschwelle wie oben).
+  ac_charge_window_days: 30.0
   # Einseitiger Ausfuehrungsversatz: der Slot-Audit summiert nicht auf, ein
   # Versatz von wenigen Watt je Slot ist ueber eine Woche trotzdem kWh.
   execution_bias_window_days: 7.0

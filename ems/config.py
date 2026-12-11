@@ -850,6 +850,12 @@ class MonitoringConfig:
     # ab dem gemessenen SoC, der Fehler summiert sich dort nie auf.
     efficiency_window_days: float = 7.0
     efficiency_alert_percent: float = 6.0   # Warnung ab dieser rel. Abweichung
+    # AC-Ladewirkungsgrad (Netz -> Speicher) braucht ein eigenes, laengeres
+    # Fenster: entladen wird taeglich, netzgeladen nur an einzelnen Tagen, und
+    # von einem Ladeblock taugen nur die Randslots (die Messung braucht ruhige
+    # Nachbarn). Im Dezember 2026 lagen in 7 Tagen 3 brauchbare Slots, in 30
+    # Tagen 21 - die Karte zeigte wochenlang "noch kein Messwert".
+    ac_charge_window_days: float = 30.0
     # Einseitiger Ausführungsversatz: der Slot-Audit summiert nicht auf, ein
     # Versatz von wenigen Watt je Slot ist über eine Woche trotzdem kWh.
     execution_bias_window_days: float = 7.0
@@ -2035,6 +2041,7 @@ def load_config(path: str) -> Config:
         efficiency_window_days=float(mon.get("efficiency_window_days", 7.0)),
         efficiency_alert_percent=float(
             mon.get("efficiency_alert_percent", 6.0)),
+        ac_charge_window_days=float(mon.get("ac_charge_window_days", 30.0)),
         execution_bias_window_days=float(
             mon.get("execution_bias_window_days", 7.0)),
         execution_bias_alert_w=float(mon.get("execution_bias_alert_w", 50.0)),

@@ -764,3 +764,39 @@ def test_drift_card_shows_the_ac_charge_measurement(tmp_path):
     assert out["inverter_efficiency"] == pytest.approx(0.94, abs=0.002)
     assert out["measured"] == pytest.approx(0.921, abs=0.002)
     assert out["alert"] is False
+
+
+def test_drift_card_measures_ac_charge_over_its_own_longer_window(tmp_path):
+    """Netzladen ist selten: die AC-Karte schaut 30 Tage zurueck, nicht die 7
+    Tage der Entladekarte. Im Dezember 2026 lagen in 7 Tagen 3 brauchbare
+    Slots, in 30 Tagen 21 - mit dem gemeinsamen Fenster stand die Karte
+    wochenlang auf "noch kein Messwert"."""
+    from ems.drift import DriftMonitor
+    from ems.local_history import write_actuals
+
+    cfg = make_config()
+    cfg.e3dc_rscp.history_db_path = str(tmp_path / "hist.sqlite")
+    cfg.house_battery.charge_efficiency = 0.98
+    cfg.house_battery.ac_charge_efficiency = 0.93
+    assert cfg.monitoring.efficiency_window_days == 7.0
+    assert cfg.monitoring.ac_charge_window_days == 30.0
+    frame = _netzlade_frame(eta=0.94, ladungen=5)
+    # je Ladung drei Tage Abstand, die juengste 9 Tage vor "jetzt"
+    block = pd.to_timedelta([3 * (i // 5) for i in range(len(frame))], unit="D")
+    frame.index = frame.index + block
+    for ts, row in frame.iterrows():
+        write_actuals(cfg.e3dc_rscp.history_db_path, ts,
+                      {"battery_w": row["battery_w"], "soc_percent": 50.0,
+                       "pv_w": row["pv_w"], "house_load_w": row["house_w"],
+                       "grid_w": row["grid_w"]})
+    jetzt = frame.index[-1] + pd.Timedelta(days=9)
+
+    out = DriftMonitor(cfg).check_ac_charge_model(jetzt)
+    assert out["windows"] == 5
+    assert out["window_days"] == 30.0
+    assert out["measured"] == pytest.approx(0.921, abs=0.002)
+
+    cfg.monitoring.ac_charge_window_days = 7.0
+    out = DriftMonitor(cfg).check_ac_charge_model(jetzt)
+    assert out["measured"] is None and out["windows"] == 0
+    assert out["window_days"] == 7.0

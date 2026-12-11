@@ -251,6 +251,7 @@ FIELD_DESCRIPTIONS = {
     "monitoring.drift_enabled": "Abweichung zwischen prognostiziertem und echtem Ladestand überwachen.",
     "monitoring.drift_window_hours": "Zeitfenster, über das die Drift gemittelt wird.",
     "monitoring.drift_alert_percent": "Ab dieser mittleren Abweichung in Prozentpunkten wird gewarnt.",
+    "monitoring.ac_charge_window_days": "Zeitfenster in Tagen, aus dem der AC-Ladewirkungsgrad (Netz -> Akku) gemessen wird. Netzladen ist selten, daher länger als beim Entladen.",
     "monitoring.execution_soc_tolerance_percent": "Zulässige Abweichung des Ladestands bei der Ausführungsprüfung.",
     "monitoring.execution_battery_tolerance_w": "Zulässige Abweichung der Akkuleistung bei der Ausführungsprüfung.",
     "monitoring.execution_grid_tolerance_w": "Zulässige Abweichung der Netzleistung bei der Ausführungsprüfung.",
