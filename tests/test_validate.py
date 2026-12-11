@@ -71,6 +71,35 @@ def test_detects_simultaneous_charge_discharge():
     assert "mutex.charge_discharge" in _rules(validate_plan(cfg, res, inp), "error")
 
 
+def test_expensive_grid_charge_is_reported_only_from_half_a_kwh():
+    """Kleine teure Rest-Nachladungen (11.12.2026: 0,04-0,13 kWh bei 37-38 ct,
+    Wert ~0,3 ct) sind kein Befund; eine echte teure Ladung bleibt einer."""
+    from ems.validate import GRID_CHARGE_EXPENSIVE_MIN_KWH
+
+    cfg = make_config()
+    idx = pd.date_range("2026-06-10 00:00", "2026-06-11 00:00", freq="15min",
+                        tz=TZ, inclusive="left")
+    price = np.where((idx.hour >= 17) & (idx.hour < 21), 40.0, 25.0)
+    inp, res = _solve(cfg, price_ct_kwh=price)
+    t = res.table
+    assert "econ.grid_charge_expensive" not in _rules(validate_plan(cfg, res, inp))
+
+    abend = t.index[(t.index.hour == 18)]          # 4 Slots zu 40 ct
+    t.loc[abend[0], "batt_ac_charge_w"] = 500.0    # 0,125 kWh
+    assert "econ.grid_charge_expensive" not in _rules(validate_plan(cfg, res, inp))
+
+    # zwei kleine, getrennte Bloecke summieren sich nicht
+    t.loc[abend[2], "batt_ac_charge_w"] = 1900.0   # 0,475 kWh
+    assert "econ.grid_charge_expensive" not in _rules(validate_plan(cfg, res, inp))
+
+    # ein zusammenhaengender Block ab 0,5 kWh wird gemeldet, alle seine Slots
+    t.loc[abend[1], "batt_ac_charge_w"] = 500.0
+    treffer = [x for x in validate_plan(cfg, res, inp)
+               if x.rule == "econ.grid_charge_expensive"]
+    assert len(treffer) == 1 and treffer[0].count == 3
+    assert f"{GRID_CHARGE_EXPENSIVE_MIN_KWH:.1f} kWh" in treffer[0].detail
+
+
 def test_detects_disguised_grid_charge():
     """DC-Laden über den PV-Überschuss hinaus (getarntes Netzladen)."""
     cfg = make_config()

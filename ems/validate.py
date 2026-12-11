@@ -32,6 +32,12 @@ from .optimizer import (OptimizerInputs, OptimizerResult, grid_charge_min_slots,
 TOL_W = 5.0        # Leistungs-Toleranz (Rundung in der Tabelle: 0.1 W)
 TOL_WH = 10.0      # SoC-/Energie-Toleranz
 _MAX_SLOTS = 4     # je Regel höchstens so viele Slots einzeln melden
+# Teures Netzladen erst ab dieser Menge je zusammenhaengendem Block melden.
+# Darunter liegen Rest-Nachladungen, die das Modell aus seinen Strafkosten
+# (vermeidbarer Bezug, Richtungswechsel) heraus plant: am 11.12.2026 drei
+# Warnungen fuer 0,04-0,13 kWh bei 37-38 ct, Wert rund 0,3 ct, ab dem
+# naechsten Plan wieder verschwunden.
+GRID_CHARGE_EXPENSIVE_MIN_KWH = 0.5
 
 
 @dataclass
@@ -334,9 +340,15 @@ def validate_plan(config: Config, result: OptimizerResult,
     if len(tail) > n_tail:
         tail.iloc[-n_tail:] = True
 
+    teuer = (ac > TOL_W) & (price > med_price) & (~tail)
+    # Je zusammenhaengendem Block teurer Ladeslots die Menge summieren; kleine
+    # Bloecke nicht melden (siehe GRID_CHARGE_EXPENSIVE_MIN_KWH).
+    block = (teuer != teuer.shift(fill_value=False)).cumsum()
+    block_kwh = (ac.where(teuer, 0.0) * dt / 1000.0).groupby(block).transform("sum")
     add(_mask_violation("econ.grid_charge_expensive", "warning",
-        (ac > TOL_W) & (price > med_price) & (~tail),
-        f"Netzladen über Median-Preis ({med_price:.1f} ct/kWh)"))
+        teuer & (block_kwh >= GRID_CHARGE_EXPENSIVE_MIN_KWH - 1e-9),
+        f"Netzladen über Median-Preis ({med_price:.1f} ct/kWh), "
+        f"ab {GRID_CHARGE_EXPENSIVE_MIN_KWH:.1f} kWh je Block"))
 
     if "discharge_limited" in t.columns:
         # "Keine teurere Stunde mehr voraus": dann gibt es keinen Grund, die
