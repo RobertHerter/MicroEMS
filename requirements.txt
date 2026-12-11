@@ -27,7 +27,7 @@ PuLP>=4.3.1,<5
 # (duenner Start + Zielwert-Pruefung in ems/optimizer.py, _WarmHiGHS) laeuft
 # es korrekt; neue Versionen trotzdem nicht blind uebernehmen, sondern
 # tests/test_highs_warmstart.py und ein Replay echter Folgelaeufe pruefen.
-highspy>=1.16.0
+highspy>=1.16.1
 
 # Feiertage (Verbrauchsprognose)
 holidays>=0.109
