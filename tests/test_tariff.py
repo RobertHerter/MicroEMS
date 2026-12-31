@@ -4,7 +4,7 @@ from __future__ import annotations
 import pandas as pd
 
 from ems import energycharts, tariff
-from ems.config import parse_grid_fee_windows
+from ems.config import parse_grid_fee_windows, parse_tariff_periods
 from ems.local_history import read_spot, write_spot
 
 
@@ -144,3 +144,65 @@ def test_read_spot_signal_keeps_raw_sign_separate_from_retail(tmp_path):
     retail = tariff.read_price_signal(cfg, None, start, end)
     assert raw.iloc[0] == -2.0
     assert retail.iloc[0] > 0.0
+
+
+# Tarif 2026 -> 2027, wie er an der Anlage hinterlegt ist
+_ALT = dict(type="dynamic", markup_percent=0.0, markup_ct_kwh=2.05,
+            levies_ct_kwh=6.36, vat_percent=19.0, grid_fee_mode="14a",
+            grid_fee_default_ct_kwh=4.72)
+_NEU = {"valid_from": "2027-01-01", "markup_ct_kwh": 2.09, "levies_ct_kwh": 5.04,
+        "grid_fee_default_ct_kwh": 5.51,
+        "grid_fee_windows": [{"ct_kwh": 8.74, "months": [4, 5, 6, 7, 8, 9],
+                              "hours": ["18-21"]}]}
+
+
+def _zeitraum_cfg(*perioden):
+    alt = parse_grid_fee_windows([{"ct_kwh": 9.03, "months": [4, 5, 6, 7, 8, 9],
+                                   "hours": ["17-22"]}])
+    return _cfg(**_ALT, grid_fee_windows=alt,
+                periods=parse_tariff_periods(list(perioden)))
+
+
+def test_tariff_period_switches_at_local_midnight():
+    """Ein Plan ueber den Stichtag hinweg rechnet beide Tarife - die Grenze ist
+    lokale Mitternacht, auch bei UTC-Index (23:00 UTC = 00:00 Berlin)."""
+    cfg = _zeitraum_cfg(_NEU)
+    alt, neu = (10 + 2.05 + 6.36 + 4.72) * 1.19, (10 + 2.09 + 5.04 + 5.51) * 1.19
+    for tz in ("Europe/Berlin", "UTC"):
+        idx = pd.date_range("2026-12-31 23:30", periods=4, freq="15min",
+                            tz="Europe/Berlin").tz_convert(tz)
+        out = tariff.apply_tariff(pd.Series(10.0, index=idx), cfg)
+        assert out.index.equals(idx)
+        assert out.round(6).tolist() == [round(x, 6) for x in (alt, alt, neu, neu)]
+
+
+def test_tariff_period_replaces_windows_and_keeps_the_past():
+    cfg = _zeitraum_cfg(_NEU)
+
+    def netz(ts):
+        idx = pd.DatetimeIndex([pd.Timestamp(ts, tz="Europe/Berlin")])
+        t = tariff.tariff_at(cfg.tariff, idx[0].date())
+        return float(tariff.grid_fee_series(idx, t).iloc[0])
+
+    assert netz("2026-07-01 17:30") == 9.03      # 2026: Hochlast 17-22
+    assert netz("2027-07-01 17:30") == 5.51      # 2027: erst ab 18 Uhr
+    assert netz("2027-07-01 18:30") == 8.74
+    assert netz("2027-07-01 21:00") == 5.51
+    assert cfg.tariff.markup_ct_kwh == 2.05      # Grundblock unveraendert
+
+
+def test_tariff_periods_inherit_from_the_previous_one_and_keep_nan():
+    cfg = _zeitraum_cfg({"valid_from": "2028-01-01", "levies_ct_kwh": 7.0}, _NEU)
+    t = tariff.tariff_at(cfg.tariff, pd.Timestamp("2028-02-01").date())
+    assert (t.levies_ct_kwh, t.markup_ct_kwh) == (7.0, 2.09)
+    idx = pd.date_range("2026-12-31 23:45", periods=2, freq="15min", tz="Europe/Berlin")
+    out = tariff.apply_tariff(pd.Series([float("nan"), 10.0], index=idx), cfg)
+    assert pd.isna(out.iloc[0]) and not pd.isna(out.iloc[1])
+
+
+def test_tariff_periods_reject_bad_dates():
+    import pytest
+    for schlecht in ([{"markup_ct_kwh": 1.0}], [{"valid_from": "0.10.2027"}],
+                     [_NEU, _NEU], [{"valid_from": "2027-01-01", "grid_fee_mode": "x"}]):
+        with pytest.raises(ValueError, match="tariff.periods"):
+            parse_tariff_periods(schlecht)

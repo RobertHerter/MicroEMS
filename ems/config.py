@@ -15,7 +15,7 @@ import tempfile
 import contextlib
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import date, datetime, time
 from typing import Any, Dict, Optional
 
 import yaml
@@ -1029,6 +1029,22 @@ class GridFeeWindow:
 
 
 @dataclass
+class TariffPeriod:
+    """Preisbestandteile, die ab einem Stichtag gelten (Jahreswechsel,
+    Anbieterwechsel). Nicht gesetzte Felder (None) erben vom Abschnitt davor,
+    der erste vom Grundblock ``tariff``."""
+    valid_from: date                          # lokaler Tag, ab 00:00 Uhr
+    markup_percent: Optional[float] = None
+    markup_ct_kwh: Optional[float] = None
+    levies_ct_kwh: Optional[float] = None
+    vat_percent: Optional[float] = None
+    grid_fee_mode: Optional[str] = None
+    grid_fee_ct_kwh: Optional[float] = None
+    grid_fee_default_ct_kwh: Optional[float] = None
+    grid_fee_windows: Optional[list] = None   # ersetzt die Liste als Ganzes
+
+
+@dataclass
 class TariffConfig:
     # Bezugspreis direkt aus Energy-Charts (Spot) + Tarifmodell statt InfluxDB.
     enabled: bool = False
@@ -1044,6 +1060,10 @@ class TariffConfig:
     grid_fee_default_ct_kwh: float = 0.0  # bei 14a: Fallback, wenn kein Fenster passt
     grid_fee_windows: list = field(default_factory=list)  # bei 14a: [GridFeeWindow]
     history_backfill_days: int = 400   # Tiefe des einmaligen Spot-Backfills
+    # Ab einem Stichtag geaenderte Bestandteile, aufsteigend nach Datum. Je Slot
+    # gilt der Abschnitt seines Tages: Plaene ueber den Stichtag hinweg rechnen
+    # beide Tarife, und die Auswertung alter Tage behaelt den damaligen Preis.
+    periods: list = field(default_factory=list)   # [TariffPeriod]
 
 
 @dataclass
@@ -1220,6 +1240,48 @@ def parse_grid_fee_windows(raw) -> list:
             date_to=(str(w["date_to"]) if w.get("date_to") else None),
             weekdays=[int(d) for d in w["weekdays"]] if w.get("weekdays") else None,
         ))
+    return out
+
+
+_GRID_FEE_MODES = ("static", "included", "14a")
+
+
+def parse_tariff_periods(raw) -> list:
+    """``tariff.periods`` in TariffPeriod-Objekte, aufsteigend nach Stichtag."""
+    if not raw:
+        return []
+    out = []
+    for i, p in enumerate(raw):
+        pfad = f"tariff.periods[{i}]"
+        try:
+            ab = date.fromisoformat(str(p.get("valid_from")))
+        except ValueError:
+            raise ValueError(
+                f"{pfad}.valid_from muss ein Datum JJJJ-MM-TT sein.") from None
+
+        def zahl(name):
+            return None if p.get(name) is None else float(p[name])
+
+        modus = p.get("grid_fee_mode")
+        if modus is not None and modus not in _GRID_FEE_MODES:
+            raise ValueError(f"{pfad}.grid_fee_mode muss 'static', 'included' "
+                             "oder '14a' sein.")
+        out.append(TariffPeriod(
+            valid_from=ab,
+            markup_percent=zahl("markup_percent"),
+            markup_ct_kwh=zahl("markup_ct_kwh"),
+            levies_ct_kwh=zahl("levies_ct_kwh"),
+            vat_percent=zahl("vat_percent"),
+            grid_fee_mode=modus,
+            grid_fee_ct_kwh=zahl("grid_fee_ct_kwh"),
+            grid_fee_default_ct_kwh=zahl("grid_fee_default_ct_kwh"),
+            grid_fee_windows=(None if p.get("grid_fee_windows") is None
+                              else parse_grid_fee_windows(p["grid_fee_windows"])),
+        ))
+    out.sort(key=lambda p: p.valid_from)
+    tage = [p.valid_from for p in out]
+    if len(set(tage)) != len(tage):
+        raise ValueError("tariff.periods: jeder Stichtag darf nur einmal vorkommen.")
     return out
 
 
@@ -1561,6 +1623,11 @@ def _warn_unknown_keys(raw: dict, quelle: str) -> None:
     for i, item in enumerate(liste(raw.get("tariff"), "grid_fee_windows")):
         pruefe(item, _field_names(GridFeeWindow),
                f"tariff.grid_fee_windows[{i}]")
+    for i, item in enumerate(liste(raw.get("tariff"), "periods")):
+        pruefe(item, _field_names(TariffPeriod), f"tariff.periods[{i}]")
+        for j, fenster in enumerate(liste(item, "grid_fee_windows")):
+            pruefe(fenster, _field_names(GridFeeWindow),
+                   f"tariff.periods[{i}].grid_fee_windows[{j}]")
     # window/season: Kurzschreibweise {from, to}; mqtt_topic und
     # pv_surplus_only sind Alt-Namen, die weiter gelesen werden.
     last_felder = _field_names(ControllableLoad, "window", "season",
@@ -2115,10 +2182,11 @@ def load_config(path: str) -> Config:
         grid_fee_default_ct_kwh=float(t.get("grid_fee_default_ct_kwh", 0.0)),
         grid_fee_windows=parse_grid_fee_windows(t.get("grid_fee_windows")),
         history_backfill_days=int(t.get("history_backfill_days", 400)),
+        periods=parse_tariff_periods(t.get("periods")),
     )
     if tariff.type not in ("dynamic", "fixed"):
         raise ValueError("tariff.type muss 'dynamic' oder 'fixed' sein.")
-    if tariff.grid_fee_mode not in ("static", "included", "14a"):
+    if tariff.grid_fee_mode not in _GRID_FEE_MODES:
         raise ValueError("tariff.grid_fee_mode muss 'static', 'included' oder '14a' sein.")
 
     sc = raw.get("solcast", {})

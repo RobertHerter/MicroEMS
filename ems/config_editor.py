@@ -227,6 +227,7 @@ FIELD_DESCRIPTIONS = {
     # -- Tarif ---------------------------------------------------------------
     "tariff.enabled": "Bezugspreis aus Spotpreis und Tarifmodell berechnen statt aus der InfluxDB lesen.",
     "tariff.history_backfill_days": "Wie weit die Preishistorie beim ersten Lauf nachgeladen wird.",
+    "tariff.periods[].valid_from": "Ab diesem Tag (JJJJ-MM-TT, 00:00 Uhr) gelten die Werte des Abschnitts. Nicht gesetzte Werte bleiben wie davor.",
     "tariff.grid_fee_windows[].ct_kwh": "Netzentgelt in diesem Zeitfenster (netto ct/kWh).",
     "tariff.grid_fee_windows[].hours[]": "Stunden, für die dieses Fenster gilt (Ende ausschließlich).",
     "tariff.grid_fee_windows[].months[]": "Monate, für die dieses Fenster gilt.",

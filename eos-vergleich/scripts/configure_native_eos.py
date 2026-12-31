@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import urllib.request
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -49,6 +49,20 @@ def annual_house_energy_kwh() -> float:
     return round(float(watts) / samples * 8760.0 / 1000.0, 1)
 
 
+def tariff_today(tariff: dict, today: date | None = None) -> dict:
+    """Tarif samt der schon geltenden Abschnitte aus ``tariff.periods``.
+
+    EOS kennt nur einen festen Aufschlag, also nach einem Stichtag neu
+    ausfuehren."""
+    today = today or date.today()
+    merged = dict(tariff)
+    for period in sorted(tariff.get("periods") or [],
+                         key=lambda p: str(p["valid_from"])):
+        if date.fromisoformat(str(period["valid_from"])) <= today:
+            merged.update({k: v for k, v in period.items() if v is not None})
+    return merged
+
+
 def main() -> None:
     config = yaml.safe_load(MICROEMS_CONFIG.read_text())
     general = config["general"]
@@ -57,7 +71,7 @@ def main() -> None:
     pv_model = config["pv_model"]
     arrays = pv_model["arrays"]
     inverter_power = round(float(inverter["max_ac_power_w"]))
-    tariff = config["tariff"]
+    tariff = tariff_today(config["tariff"])
     # EOS supports one constant surcharge, not MicroEMS' §14a time windows.
     charges_eur_kwh = (
         float(tariff["markup_ct_kwh"])

@@ -434,6 +434,14 @@ class AnnualLoadTest(unittest.TestCase):
             with mock.patch.object(self.module, "MICROEMS_DB", database):
                 return self.module.annual_house_energy_kwh()
 
+    def test_tarif_nimmt_erst_ab_dem_stichtag_die_neuen_werte(self):
+        tariff = {"markup_ct_kwh": 2.05, "vat_percent": 19.0, "periods": [
+            {"valid_from": "2027-01-01", "markup_ct_kwh": 2.09}]}
+        heute = datetime(2026, 12, 31).date()
+        self.assertEqual(self.module.tariff_today(tariff, heute)["markup_ct_kwh"], 2.05)
+        neu = self.module.tariff_today(tariff, heute + timedelta(days=1))
+        self.assertEqual((neu["markup_ct_kwh"], neu["vat_percent"]), (2.09, 19.0))
+
     def test_kurze_historie_wird_auf_ein_jahr_hochgerechnet(self):
         # 30 Tage mit konstant 1 kW sind 720 kWh. Als "Jahresverbrauch"
         # uebergeben skalierte EOS sein Lastprofil auf ein Zwoelftel.

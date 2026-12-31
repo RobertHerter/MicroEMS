@@ -15,11 +15,17 @@ Netzentgelt-Modi:
   * "14a"      – §14a EnWG zeitvariabel: Fensterliste (Uhrzeit/Monat/Datum/
                  Wochentag), erstes passendes Fenster gewinnt, sonst Default.
 
+Stichtage (`tariff.periods`): ändern sich Bestandteile zu einem Datum
+(Jahreswechsel, Anbieterwechsel), gilt je Slot der Abschnitt seines lokalen
+Tages. So rechnet ein Plan über den Stichtag hinweg richtig, und Auswertungen
+früherer Tage behalten den damaligen Preis.
+
 Bei fester Tarifart (`type: fixed`) entfällt der Spot; der Preis ist konstant
 `fixed_ct_kwh` (brutto).
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 import pandas as pd
@@ -73,16 +79,45 @@ def grid_fee_series(index: pd.DatetimeIndex, tariff) -> pd.Series:
     return pd.Series(vals, index=index, dtype="float64")
 
 
+def tariff_at(tariff, day):
+    """Tarif, wie er am lokalen Tag ``day`` (datetime.date) gilt."""
+    for p in tariff.periods:                    # aufsteigend nach Stichtag
+        if p.valid_from > day:
+            break
+        neu = {f.name: getattr(p, f.name) for f in dataclasses.fields(p)
+               if f.name != "valid_from" and getattr(p, f.name) is not None}
+        tariff = dataclasses.replace(tariff, **neu)
+    return tariff
+
+
+def _price_with(spot_ct: pd.Series, t) -> pd.Series:
+    """Bezugspreis (brutto) mit EINEM Satz Bestandteile."""
+    net_energy = spot_ct * (1.0 + t.markup_percent / 100.0) + t.markup_ct_kwh
+    grid_fee = grid_fee_series(spot_ct.index, t)
+    net = net_energy + t.levies_ct_kwh + grid_fee
+    return net * (1.0 + t.vat_percent / 100.0)
+
+
 def apply_tariff(spot_ct: pd.Series, config) -> pd.Series:
     """Spotpreis-Serie (ct/kWh netto) -> Bezugspreis (ct/kWh brutto).
     NaN-Slots (fehlende/unveröffentlichte Preise) bleiben NaN."""
     t = config.tariff
     if t.type == "fixed":
         return pd.Series(t.fixed_ct_kwh, index=spot_ct.index, dtype="float64")
-    net_energy = spot_ct * (1.0 + t.markup_percent / 100.0) + t.markup_ct_kwh
-    grid_fee = grid_fee_series(spot_ct.index, t)
-    net = net_energy + t.levies_ct_kwh + grid_fee
-    return net * (1.0 + t.vat_percent / 100.0)
+    if not t.periods or spot_ct.empty:
+        return _price_with(spot_ct, t)
+    # Der Stichtag ist ein lokaler Kalendertag, wie die §14a-Fenster.
+    idx = spot_ct.index
+    lokal = (idx if idx.tz is None else idx.tz_convert(config.general.timezone))
+    tage = lokal.tz_localize(None).normalize()
+    abschnitt = sum((tage >= pd.Timestamp(p.valid_from)).astype(int)
+                    for p in t.periods)
+    out = pd.Series(float("nan"), index=idx, dtype="float64")
+    for n in sorted(set(abschnitt)):
+        maske = abschnitt == n
+        tag = tage[maske][0].date()
+        out[maske] = _price_with(spot_ct[maske], tariff_at(t, tag)).to_numpy()
+    return out
 
 
 def read_price_signal(config, repo, start, end) -> pd.Series:

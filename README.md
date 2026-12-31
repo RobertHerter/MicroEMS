@@ -184,6 +184,12 @@ fünf Minuten begrenzt. Der Fallback ersetzt keine Erzeugungsdaten.
 Netzentgelt `static`/`included`/`14a` (§14a EnWG zeitvariabel). Tiefe Historie via
 `energycharts_backfill.py`. Fehlende Folgetag-Preise ergänzt die Ähnliche-Tage-Schätzung.
 
+Ändern sich Bestandteile zu einem Stichtag (Netzentgelt zum Jahreswechsel, neuer
+Anbieter), kommen sie als Abschnitt mit `valid_from` in `tariff.periods`, die
+bisherigen Werte bleiben stehen. Je Slot gilt der Abschnitt seines Tages: Ein Plan
+über den Stichtag hinweg rechnet beide Tarife, und Ersparnis und Auswertungen
+früherer Tage behalten den damaligen Preis.
+
 **PV-Vorhersage** – zwei austauschbare Quellen (nicht gleichzeitig aktiv):
 - `solcast`: rooftop-site-Forecast inkl. P10/P90, mehrere Keys/Resourcen,
   `combine: sum|mean`, Abruf-Budget `calls_per_key_per_day` über das Tageslicht

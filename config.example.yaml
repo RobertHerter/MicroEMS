@@ -131,6 +131,17 @@ tariff:
   grid_fee_windows:
     - {ct_kwh: 12.0, hours: ["16-20"]}                       # HT nachmittags
     - {ct_kwh: 3.0,  hours: ["0-6"], date_from: "11-01", date_to: "02-28"}  # NT Winter-Nacht
+  # Aenderung zu einem Stichtag (neues Netzentgelt zum Jahreswechsel, Anbieter-
+  # wechsel): ab valid_from, 00:00 Uhr lokal, gelten die hier genannten Werte,
+  # alle anderen bleiben wie davor. Die alten Werte oben stehen lassen - Aus-
+  # wertungen frueherer Tage rechnen mit ihnen weiter. Moeglich: markup_percent,
+  # markup_ct_kwh, levies_ct_kwh, vat_percent und alle grid_fee_*.
+  periods: []
+  # periods:
+  #   - valid_from: "2027-01-01"
+  #     markup_ct_kwh: 2.0
+  #     levies_ct_kwh: 5.0
+  #     grid_fee_default_ct_kwh: 5.5
 
 # -----------------------------------------------------------------------------
 # PV-Vorhersage / Solcast (statt InfluxDB pv_forecast)
